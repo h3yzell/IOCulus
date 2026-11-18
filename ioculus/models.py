@@ -1,0 +1,38 @@
+"""Data models shared by every IOCulus stage."""
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+IocType = Literal["ip", "domain", "url", "md5", "sha1", "sha256"]
+
+
+class Candidate(BaseModel):
+    """One unique (type, value) found in a report.
+
+    `sources` keeps EVERY JSON path where the value appeared. The evidence
+    verifier later uses these paths to check the LLM's citations.
+    """
+    type: IocType
+    value: str
+    sources: list[str] = Field(default_factory=list)
+
+
+class Skipped(BaseModel):
+    """A value the parser saw but rejected, kept for transparency."""
+    type: str
+    value: str
+    source: str
+    reason: str
+
+
+class ExtractionResult(BaseModel):
+    report_file: str
+    sample_sha256: str | None = None
+    candidates: list[Candidate] = Field(default_factory=list)
+    skipped: list[Skipped] = Field(default_factory=list)
+
+    def counts(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for c in self.candidates:
+            out[c.type] = out.get(c.type, 0) + 1
+        return out
