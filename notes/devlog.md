@@ -98,6 +98,46 @@
   Akamai CDN (`e8652.dscx.akamaiedge.net`) and Cloudflare DNS (`1.1.1.1`).
   This illustrates the core problem the project addresses.
 
+**Baseline A and STIX export**
+
+*Done*
+- Added a shared `Prediction` model (`type`, `value`, `label`, `method`, `reason`,
+  `verified`) so Baseline A, Baseline B and the LLM (C) all produce the same output format
+  and can be scored by the same evaluation code.
+- Implemented **Baseline A** (`ioculus/baselines.py`): every valid candidate is predicted
+  malicious. Runs over the saved candidate files
+  (`python -m ioculus.baselines a data\processed\candidates`) and writes
+  `data/processed/predictions/A/`. Ran on all 20 dev reports. 2 tests.
+- Implemented **STIX 2.1 export** (`ioculus/stix_export.py`): one bundle per report
+  containing an Identity ("IOCulus prototype"), one Indicator per exportable prediction,
+  and one Note per Indicator holding provenance (report file, sample SHA-256, method,
+  verified flag, JSON source paths). Output in `data/processed/stix/<method>/`.
+  9 tests (pattern format and validity per IoC type, quote escaping, export filtering,
+  provenance Note linkage, round-trip through the stix2 parser). 27 tests passing in total.
+- Checked an exported bundle (`emotet_5d57ea583cd1.stix.json`) in the OASIS STIX
+  Visualizer: parsed as valid STIX 2.1; Indicators and Notes linked by `refers-to`;
+  provenance visible in the Note content. Screenshot kept for Chapter 3.
+
+*Decided*
+- Baselines read the saved candidate files instead of re-parsing reports, so every method
+  is scored on the identical candidate list.
+- **Export rule:** only `malicious` predictions are exported, and never ones with
+  `verified = False` (failed evidence check). Benign and uncertain results stay in the
+  audit output only. Baselines use `verified = None` (not applicable).
+- Provenance is stored in STIX **Note** objects (as in the proposal), not custom properties,
+  so bundles stay standard-compliant.
+- Pattern values are escaped (quotes, backslashes) and every pattern is validated with
+  `stix2patterns` before export, because report content is untrusted.
+- A fixed Identity ID is used so all bundles share the same creator.
+
+*Findings*
+- Baseline A exports the Google IP `172.217.23.227` as a "malicious-activity" Indicator,
+  showing why unfiltered extraction makes a poor threat-intelligence feed.
+- The visualizer does not draw `created_by_ref` as an edge, so the Identity appears
+  unconnected; this is display behaviour, not a bundle error.
+
 **Next**
-- Baseline A (label every candidate malicious).
-- Choose the LLM (target Wed 18 Nov), context builder, LLM classifier v1.
+- Choose the LLM (cost, privacy, hardware, structured JSON output).
+- Context builder, LLM classifier v1, evidence verifier.
+- `ioculus run` command joining parser -> classifier -> verifier -> STIX;
+  then Baseline B.
