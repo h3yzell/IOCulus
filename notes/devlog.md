@@ -1,7 +1,5 @@
 # IOCulus development log
 
----
-
 ## Mon 16 Nov 2026
 
 **Done**
