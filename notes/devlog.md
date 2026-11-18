@@ -1,0 +1,103 @@
+# IOCulus development log
+
+---
+
+## Mon 16 Nov 2026
+
+**Done**
+- Set up the project: Python virtual environment, Git repository, folder structure
+  (`ioculus/`, `scripts/`, `tests/`, `notes/`, `data/raw/dev`, `data/raw/eval`), `.gitignore`.
+- Installed dependencies: pydantic, pytest, rich, stix2 (pinned in `requirements.txt`).
+- Downloaded the Avast-CTU Public CAPEv2 Dataset (reduced/"small" version).
+
+**Decided**
+- Data source: Avast-CTU Public CAPEv2 Dataset (48,976 CAPEv2 reports, 10 families,
+  collected Jul-Sep 2021 at CTU Prague). Existing reports only; no live malware execution.
+- Families: Emotet and Qakbot (both banking trojans with network activity, large sample counts:
+  14,429 and 4,895).
+- Reports and any derived data are never committed to Git (redistribution permissions).
+
+**Problems / findings**
+- The reduced reports contain only `behavior.summary` and `static.pe`. They have **no
+  `network`, `target`, `dropped` or `signatures` sections**, so no IPs, domains or URLs
+  can be extracted from them. The only URLs present were certificate CRL/OCSP addresses
+  from the file's code-signing certificate (e.g. `crl.certum.pl`) - benign noise.
+  -> The reduced version is unsuitable as the main data source; need the full version.
+
+---
+
+## Tue 17 Nov 2026
+
+**Done**
+- Downloaded the full Avast-CTU dataset (`public_full_reports.zip`, 18.6 GB compressed).
+
+**Problems / findings**
+- Unzipped size of the full dataset is about **560 GB** (average ~11 MB per report),
+  which exceeds available disk space. Extracting the whole archive is not feasible.
+
+---
+
+## Wed 18 Nov 2026
+
+**Done**
+- Wrote `scripts/select_reports.py`: selects reports **directly from inside the zip**
+  without extracting the archive. Steps: read the zip index -> filter Emotet/Qakbot hashes
+  from `public_labels.csv` -> shuffle with fixed seed 42 -> open reports one at a time ->
+  keep only reports with network data (`hosts`, `domains`, `dns` or `http`) and size
+  <= 100 MB -> write original bytes unchanged -> write `data/manifest.csv` (provenance:
+  sha256, family, type, detection date, split, size, network counts, source).
+- Result: 15 Emotet + 15 Qakbot reports selected (10 dev + 5 eval per family).
+  Emotet: 16 checked, 1 rejected for no network data. Qakbot: 15 checked, 0 rejected.
+  Total disk use < 1 GB.
+- Inspected the structure of full reports. Confirmed sections: `target.file` (hashes),
+  `network.hosts` (list of {ip, country_name, ...}), `network.dead_hosts` ([ip, port] pairs),
+  `network.domains`, `network.dns` (request + answers), `network.http` (uri, host, port,
+  method, ...), `dropped` (files with sha256), plus `signatures`, `suricata`, `behavior`,
+  `ttps` for later LLM context.
+- Wrote the deterministic parser and supporting code:
+  - `ioculus/models.py` - `Candidate` (type, value, sources), `Skipped`, `ExtractionResult`.
+  - `ioculus/parser.py` - extraction, validation, normalisation, deduplication; CLI
+    (`python -m ioculus.parser <file|folder> [--save]`).
+  - `ioculus/jsonpath.py` - resolves paths like `network.dns[0].answers[2].data`
+    (to be reused by the evidence verifier).
+  - `scripts/explore.py` - prints a report's structure.
+  - `tests/test_parser.py` - 16 pytest tests (expected values, deduplication with all
+    sources kept, rejection reasons, malformed/missing sections, every source path resolves,
+    smoke test over real dev reports). All passing.
+
+**Decided**
+- **Selection method:** random sampling with a fixed seed instead of manual picking,
+  to avoid selection bias and make the dataset reproducible.
+- **Inclusion criterion:** a report must contain at least one network artefact; reports
+  > 100 MB are skipped (impractical to process and to send as LLM context).
+- **Dev/eval split fixed now** (about 70/30); `data/raw/eval` will not be opened or used
+  for tuning until the held-out evaluation in FYP2.
+- **Extracted fields:** `target.file.sha256`, `network.hosts[].ip`, `network.dead_hosts[][0]`,
+  `network.domains[].domain/.ip`, `network.dns[].request`, DNS A/AAAA/CNAME answers,
+  `network.http[].uri` and `.host`, `dropped[].sha256`.
+- **Only SHA-256 for files** (not MD5/SHA-1), so each file is counted once in evaluation.
+- **Non-routable IPs rejected** (e.g. sandbox network `172.20.x.x` / `172.21.x.x`) and
+  recorded with a reason. This is input cleaning, separate from Baseline B's filtering rules.
+- **Also rejected with reasons:** invalid IPs/domains/hashes, reverse-DNS names (`.arpa`),
+  non-HTTP(S) URLs.
+- **`dead_hosts` included:** failed connections are often offline C2 servers.
+- **Input guard:** reports > 200 MB are refused; reports are treated as untrusted data.
+- Every candidate keeps **all** JSON paths where it appeared, so the evidence verifier can
+  later check the LLM's citations against the original report.
+
+**Findings (useful for the report)**
+- `emotet_5d57ea583cd1` has a single host, `172.217.23.227` (a Google IP) - likely benign
+  OS traffic inside a malware report; Baseline A would label it malicious.
+- Emotet reports are mostly bare IP hosts with no DNS/domains, consistent with Emotet's
+  hardcoded C2 IP lists. One report contacted 10 hosts across several countries;
+  CAPE flagged `network_multiple_direct_ip_connections`.
+- Qakbot contacts `www.ip-adress.com` (a legitimate "what is my IP" service used by malware
+  for reconnaissance) - a "benign service, suspicious use" case for the *uncertain* label.
+- `qakbot_29f25586761f` produced 37 candidates mixing likely C2 IPs with clearly benign
+  infrastructure: Let's Encrypt (`x1.c.lencr.org`, `crl.root-x1.letsencrypt.org`),
+  Akamai CDN (`e8652.dscx.akamaiedge.net`) and Cloudflare DNS (`1.1.1.1`).
+  This illustrates the core problem the project addresses.
+
+**Next**
+- Baseline A (label every candidate malicious).
+- Choose the LLM (target Wed 18 Nov), context builder, LLM classifier v1.
