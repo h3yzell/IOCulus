@@ -36,3 +36,16 @@ class ExtractionResult(BaseModel):
         for c in self.candidates:
             out[c.type] = out.get(c.type, 0) + 1
         return out
+
+
+Label = Literal["malicious", "benign", "uncertain"]
+
+
+class Prediction(BaseModel):
+    """One method's verdict on one candidate (same shape for A, B and the LLM)."""
+    type: IocType
+    value: str
+    label: Label
+    method: str          # "A", "B" or "C"
+    reason: str = ""
+    
