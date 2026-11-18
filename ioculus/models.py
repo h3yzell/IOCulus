@@ -48,4 +48,5 @@ class Prediction(BaseModel):
     label: Label
     method: str          # "A", "B" or "C"
     reason: str = ""
+    verified: bool | None = None   # None = not applicable (baselines); False = failed evidence check
     
