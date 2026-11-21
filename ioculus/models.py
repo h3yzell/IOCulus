@@ -1,7 +1,7 @@
 """Data models shared by every IOCulus stage."""
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 IocType = Literal["ip", "domain", "url", "md5", "sha1", "sha256"]
 
@@ -41,12 +41,37 @@ class ExtractionResult(BaseModel):
 Label = Literal["malicious", "benign", "uncertain"]
 
 
+class Evidence(BaseModel):
+    """A cited JSON path and snippet from the original CAPEv2 report."""
+    path: str
+    snippet: str
+
+
 class Prediction(BaseModel):
     """One method's verdict on one candidate (same shape for A, B and the LLM)."""
     type: IocType
     value: str
     label: Label
-    method: str          # "A", "B" or "C"
-    reason: str = ""
+    method: str = "C"          # "A", "B" or "C"
+    reason: str = ""           # rationale / explanation
+    evidence: list[Evidence] = Field(default_factory=list)
     verified: bool | None = None   # None = not applicable (baselines); False = failed evidence check
+    verification_notes: list[str] = Field(default_factory=list)
+    model: str | None = None
+    prompt_version: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_rationale(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "rationale" in data:
+            data = dict(data)
+            rationale = data.pop("rationale")
+            if not data.get("reason") and rationale:
+                data["reason"] = rationale
+        return data
+
+    @property
+    def rationale(self) -> str:
+        return self.reason
+
     
