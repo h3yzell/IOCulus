@@ -175,9 +175,9 @@ def mock_llm_caller(
     if any(h in cand_val or h in lower_prompt for h in _UNCERTAIN_HINTS):
         label = "uncertain"
         rationale = f"Candidate {cand_val} appears to be an IP-check / reconnaissance service with dual-use ambiguity."
-    elif any(h == cand_val or cand_val.endswith("." + h) for h in _BENIGN_HINTS):
+    elif any(h in cand_val or h in lower_prompt for h in _BENIGN_HINTS):
         label = "benign"
-        rationale = f"Candidate {cand_val} matches known certificate authority, CDN, or public DNS infrastructure."
+        rationale = f"Candidate {cand_val} is associated with known certificate authority, CDN, or public DNS infrastructure."
     else:
         label = "malicious"
         rationale = f"Candidate {cand_val} is contacted during sandbox execution with suspicious network or file activity."
