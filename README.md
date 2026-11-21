@@ -21,8 +21,9 @@ Malicious, verified results are exported as **STIX 2.1** bundles.
 CAPE report -> parser -> candidates -> baseline A / B or LLM (C) -> evidence verifier -> STIX 2.1
 ```
 
-> **Status (FYP1, in development):** parser, Baseline A and STIX export are working.
-> Baseline B, the LLM classifier and the evidence verifier are in progress.
+> **Status (FYP1, Week 7 milestone complete):** parser, Baseline A, context builder,
+> LLM classifier (Method C, Claude Haiku), evidence verifier, STIX 2.1 export and the
+> end-to-end `python -m ioculus run` CLI are working. Baseline B is next in Week 8.
 
 ---
 
@@ -31,15 +32,19 @@ CAPE report -> parser -> candidates -> baseline A / B or LLM (C) -> evidence ver
 ```
 ioculus/
 ├── ioculus/              # main package
-│   ├── models.py         # shared data models (Candidate, ExtractionResult, Prediction)
+│   ├── models.py         # shared data models (Candidate, ExtractionResult, Evidence, Prediction)
 │   ├── parser.py         # deterministic IoC extraction from CAPEv2 JSON
 │   ├── jsonpath.py       # resolves paths like network.dns[0].answers[2].data
 │   ├── baselines.py      # Baseline A (and later B)
-│   └── stix_export.py    # STIX 2.1 bundle export
+│   ├── context.py        # bounded behavioural context slice + prompt-injection guards
+│   ├── classifier.py     # Method C: Claude Haiku LLM classifier + run metadata logger
+│   ├── verifier.py       # deterministic evidence verifier (path, snippet, candidate checks)
+│   ├── stix_export.py    # STIX 2.1 bundle export
+│   └── cli.py            # unified `python -m ioculus run` end-to-end command
 ├── scripts/
 │   ├── select_reports.py # picks a reproducible sample of reports from the dataset zip
 │   └── explore.py        # prints the structure of a report
-├── tests/                # pytest tests
+├── tests/                # pytest test suite (44 unit & integration tests)
 ├── notes/devlog.md       # development log
 ├── data/                 # NOT in Git (see "Getting the data")
 └── requirements.txt
@@ -111,9 +116,28 @@ Reports are **not** stored in this repository (dataset redistribution terms). IO
 All commands are run from the project folder with the virtual environment active.
 (On macOS/Linux use `/` instead of `\` in paths.)
 
-**Look at a report's structure**
+**Run the whole pipeline in one command (`ioculus run`)**
+```powershell
+# Offline dry-run (deterministic mock LLM, no API key needed)
+python -m ioculus run data\raw\dev\qakbot_29f25586761f.json --mock
+
+# Live Method C (Claude Haiku + evidence verifier; requires ANTHROPIC_API_KEY in .env)
+python -m ioculus run data\raw\dev\qakbot_29f25586761f.json
+python -m ioculus run data\raw\dev
+
+# Baseline A end-to-end
+python -m ioculus run data\raw\dev --method A
+```
+Outputs:
+- Candidates: `data/processed/candidates/<report>.candidates.json`
+- Audit JSON (every candidate with label, rationale, evidence, verification status): `data/processed/predictions/<method>/<report>.json`
+- STIX 2.1 bundle (verified malicious indicators only): `data/processed/stix/<method>/<report>.stix.json`
+- Run metadata log (model, prompt version, settings, elapsed seconds): `data/processed/runs/run_log.jsonl`
+
+**Look at a report's structure or bounded LLM context**
 ```powershell
 python scripts\explore.py data\raw\dev\qakbot_29f25586761f.json
+python -m ioculus.context data\raw\dev\qakbot_29f25586761f.json --limit 3
 ```
 
 **1. Extract candidate IoCs**
@@ -123,17 +147,19 @@ python -m ioculus.parser data\raw\dev --save                       # all dev rep
 ```
 Output: `data/processed/candidates/<report>.candidates.json`
 
-**2. Run Baseline A**
+**2. Run Baseline A or Method C (LLM Classifier + Verifier)**
 ```powershell
 python -m ioculus.baselines a data\processed\candidates
+python -m ioculus.classifier data\raw\dev --save
 ```
-Output: `data/processed/predictions/A/<report>.json`
+Output: `data/processed/predictions/A/<report>.json` or `data/processed/predictions/C/<report>.json`
 
 **3. Export to STIX 2.1**
 ```powershell
 python -m ioculus.stix_export A
+python -m ioculus.stix_export C
 ```
-Output: `data/processed/stix/A/<report>.stix.json`
+Output: `data/processed/stix/<method>/<report>.stix.json`
 
 To view a bundle, open the [OASIS STIX Visualizer](https://oasis-open.github.io/cti-stix-visualization/)
 and load the `.stix.json` file.

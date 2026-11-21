@@ -139,3 +139,102 @@
 - Context builder, LLM classifier v1, evidence verifier.
 - `ioculus run` command joining parser -> classifier -> verifier -> STIX;
   then Baseline B.
+
+---
+
+## Thu 19 Nov 2026
+
+**Done**
+- Extended `ioculus/models.py` with `Evidence(path, snippet)` and updated `Prediction`
+  to hold `evidence`, `verification_notes`, `model`, `prompt_version` and accept
+  `rationale` interchangeably with `reason`.
+- Built the behavioural context builder (`ioculus/context.py`) and 6 unit tests
+  (`tests/test_context.py`):
+  - Resolves every `Candidate.sources` path and expands sibling record fields
+    (host country/ASN, dead-host port, DNS query/answers, HTTP method/URI/user-agent,
+    dropped file name/type/guest path).
+  - Cross-references candidates across network tables (e.g. linking an IP candidate to
+    the DNS query that resolved to it, plus TCP/UDP destination ports and HTTP requests).
+  - Prioritises CAPE signatures and executed commands that directly mention the candidate,
+    followed by highest-severity behavioural signatures.
+  - Enforces input size guards (`MAX_SNIPPET_CHARS = 300`, `MAX_CONTEXT_ITEMS = 25`,
+    `MAX_CONTEXT_CHARS = 6000`) and prompt-injection detection / tag neutralisation.
+
+**Decided**
+- **LLM choice:** Anthropic **Claude Haiku** (`claude-3-5-haiku-latest`, configurable via
+  `IOCULUS_MODEL` and `ANTHROPIC_API_KEY` in `.env`) at `temperature = 0.0`. Chosen for low
+  cost per report, fast latency on per-candidate calls, and strong adherence to structured
+  JSON instructions.
+- **No extra SDK bloat:** Call the Anthropic Messages REST API directly via `requests`
+  (already pinned in `requirements.txt`) so both team members' virtual environments stay
+  identical without extra transitive dependencies.
+- **Verifiable context tagging:** Every item in the prompt context is formatted as
+  `- [exact.json.path] snippet` and pre-checked with `jsonpath.resolve`, so the LLM never
+  has to guess CAPEv2 field names or array indices.
+
+---
+
+## Fri 20 Nov 2026
+
+**Done**
+- Implemented the deterministic **Evidence Verifier** (`ioculus/verifier.py`) and 7 unit
+  tests (`tests/test_verifier.py`):
+  - Rejects or flags invented candidates not present in the parser's `ExtractionResult`.
+  - Verifies that the candidate's parser `sources` resolve in the original report.
+  - Requires at least one cited `Evidence(path, snippet)` item.
+  - Checks that every cited JSON path resolves via `ioculus.jsonpath.resolve` and every
+    cited snippet is a normalised contiguous substring of the resolved report value.
+  - Downgrades any prediction that fails verification to `label = "uncertain"` with
+    `verified = False` and detailed `verification_notes`.
+
+**Decided**
+- **All-citations-must-pass rule:** If an LLM cites two real paths and one fabricated
+  path, verification still fails and downgrades to `uncertain`. Allowing partial passes
+  could let hallucinated rationales leak into STIX 2.1 exports.
+- **Double lock with STIX export:** Failed checks both set `verified = False` and
+  downgrade `label` to `"uncertain"`, ensuring `stix_export.exportable()` never exports
+  an unverified indicator.
+
+---
+
+## Sat 21 Nov 2026
+
+**Done**
+- Implemented **LLM Classifier v1** (`ioculus/classifier.py`) and 5 unit tests
+  (`tests/test_classifier.py`):
+  - System prompt `v1` with explicit `<untrusted_report_data>` security boundary,
+    three-way label definitions (`malicious`, `benign`, `uncertain`), and strict verbatim
+    `[path]` + `snippet` citation rules.
+  - Resilient JSON parser handling raw JSON or markdown-fenced responses, with fail-safe
+    fallback to `uncertain` (`verified = False`) on malformed output or API errors.
+  - Deterministic offline `--mock` mode (`mock_llm_caller`) for unit tests and zero-cost
+    pipeline dry-runs.
+  - Per-run metadata and processing-time logging to `data/processed/runs/run_log.jsonl`
+    (timestamp, report, sample SHA-256, model, prompt version, temperature, candidate
+    counts, verification pass/fail counts, elapsed seconds).
+- Implemented the unified CLI (`ioculus/cli.py` and `ioculus/__main__.py`) plus end-to-end
+  integration tests (`tests/test_cli.py`):
+  - Single command `python -m ioculus run <report.json|folder> [--method C|A] [--mock]`
+    runs candidate extraction -> classification -> evidence verification -> audit JSON +
+    STIX 2.1 bundle export.
+
+---
+
+## Sun 22 Nov 2026
+
+**Done**
+- Verified the end-to-end pipeline (`python -m ioculus run`) across both Method A
+  (Baseline A) and Method C (Claude Haiku classifier + evidence verifier).
+- Confirmed all **44 unit and integration tests** pass (`pytest -v`).
+- Updated `README.md` and `notes/devlog.md` and pushed all Week 7 deliverables to GitHub.
+
+**Findings / focus for Week 8**
+- Cross-referencing DNS answers into IP candidate contexts allows Method C to recognise
+  when an IP belongs to benign infrastructure (e.g. Let's Encrypt `x1.c.lencr.org`) or
+  an ambiguous reconnaissance service (`www.ip-adress.com`), whereas Baseline A exports
+  all of them as malicious STIX indicators.
+- Week 8 priorities:
+  - Nabil: Baseline B (fixed filtering rules + MISP warning lists).
+  - Mukhriz: prompt tuning on the 20 dev reports, edge-case testing on large reports.
+  - Both: write the annotation guideline and independently label 5 dev reports each.
+
