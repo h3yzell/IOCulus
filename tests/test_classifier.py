@@ -1,8 +1,11 @@
-"""Unit tests for the Claude Haiku LLM classifier (Method C)."""
+"""Unit tests for the LLM classifier (Method C: DeepSeek and Claude Haiku)."""
 import json
+
+import requests
 
 from ioculus.classifier import (
     PROMPT_VERSION,
+    call_deepseek,
     classify_candidate,
     classify_report,
     parse_llm_response,
@@ -160,3 +163,38 @@ def test_classify_report_mock_mode_and_run_logging(tmp_path):
     assert record["num_candidates"] == 6
     assert record["verified_true"] == 6
     assert "elapsed_seconds" in record
+
+
+def test_call_deepseek_sends_json_mode_payload(monkeypatch):
+    captured = {}
+
+    class DummyResp:
+        status_code = 200
+        text = "ok"
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"label":"malicious","rationale":"C2","evidence":[]}'
+                        }
+                    }
+                ]
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["payload"] = json
+        return DummyResp()
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-deepseek-key")
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    reply = call_deepseek("SYS", "USER", model="deepseek-chat", temperature=0.0)
+    assert '"label":"malicious"' in reply
+    assert captured["headers"]["Authorization"] == "Bearer sk-test-deepseek-key"
+    assert captured["payload"]["model"] == "deepseek-chat"
+    assert captured["payload"]["response_format"] == {"type": "json_object"}
+

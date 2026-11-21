@@ -161,13 +161,13 @@
     `MAX_CONTEXT_CHARS = 6000`) and prompt-injection detection / tag neutralisation.
 
 **Decided**
-- **LLM choice:** Anthropic **Claude Haiku** (`claude-3-5-haiku-latest`, configurable via
-  `IOCULUS_MODEL` and `ANTHROPIC_API_KEY` in `.env`) at `temperature = 0.0`. Chosen for low
-  cost per report, fast latency on per-candidate calls, and strong adherence to structured
-  JSON instructions.
-- **No extra SDK bloat:** Call the Anthropic Messages REST API directly via `requests`
-  (already pinned in `requirements.txt`) so both team members' virtual environments stay
-  identical without extra transitive dependencies.
+- **LLM choice:** **DeepSeek** (`deepseek-chat` via `DEEPSEEK_API_KEY` in `.env`, with
+  Anthropic `claude-3-5-haiku-latest` also supported) at `temperature = 0.0`. Chosen for
+  very low cost (~$0.05 for all 20 dev reports with prompt-prefix caching), lower minimum
+  top-up, and native API-level JSON mode (`response_format = {"type": "json_object"}`).
+- **No extra SDK bloat:** Call the DeepSeek OpenAI-compatible `/chat/completions` REST API
+  directly via `requests` (already pinned in `requirements.txt`) so both team members'
+  virtual environments stay identical without extra transitive dependencies.
 - **Verifiable context tagging:** Every item in the prompt context is formatted as
   `- [exact.json.path] snippet` and pre-checked with `jsonpath.resolve`, so the LLM never
   has to guess CAPEv2 field names or array indices.
@@ -224,8 +224,8 @@
 
 **Done**
 - Verified the end-to-end pipeline (`python -m ioculus run`) across both Method A
-  (Baseline A) and Method C (Claude Haiku classifier + evidence verifier).
-- Confirmed all **44 unit and integration tests** pass (`pytest -v`).
+  (Baseline A) and Method C (DeepSeek LLM classifier + evidence verifier).
+- Confirmed all **45 unit and integration tests** pass (`pytest -v`).
 - Updated `README.md` and `notes/devlog.md` and pushed all Week 7 deliverables to GitHub.
 
 **Findings / focus for Week 8**

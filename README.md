@@ -22,8 +22,8 @@ CAPE report -> parser -> candidates -> baseline A / B or LLM (C) -> evidence ver
 ```
 
 > **Status (FYP1, Week 7 milestone complete):** parser, Baseline A, context builder,
-> LLM classifier (Method C, Claude Haiku), evidence verifier, STIX 2.1 export and the
-> end-to-end `python -m ioculus run` CLI are working. Baseline B is next in Week 8.
+> LLM classifier (Method C, DeepSeek `deepseek-chat`), evidence verifier, STIX 2.1 export
+> and the end-to-end `python -m ioculus run` CLI are working. Baseline B is next in Week 8.
 
 ---
 
@@ -37,14 +37,14 @@ ioculus/
 │   ├── jsonpath.py       # resolves paths like network.dns[0].answers[2].data
 │   ├── baselines.py      # Baseline A (and later B)
 │   ├── context.py        # bounded behavioural context slice + prompt-injection guards
-│   ├── classifier.py     # Method C: Claude Haiku LLM classifier + run metadata logger
+│   ├── classifier.py     # Method C: DeepSeek / Claude LLM classifier + run metadata logger
 │   ├── verifier.py       # deterministic evidence verifier (path, snippet, candidate checks)
 │   ├── stix_export.py    # STIX 2.1 bundle export
 │   └── cli.py            # unified `python -m ioculus run` end-to-end command
 ├── scripts/
 │   ├── select_reports.py # picks a reproducible sample of reports from the dataset zip
 │   └── explore.py        # prints the structure of a report
-├── tests/                # pytest test suite (44 unit & integration tests)
+├── tests/                # pytest test suite (45 unit & integration tests)
 ├── notes/devlog.md       # development log
 ├── data/                 # NOT in Git (see "Getting the data")
 └── requirements.txt
@@ -121,7 +121,7 @@ All commands are run from the project folder with the virtual environment active
 # Offline dry-run (deterministic mock LLM, no API key needed)
 python -m ioculus run data\raw\dev\qakbot_29f25586761f.json --mock
 
-# Live Method C (Claude Haiku + evidence verifier; requires ANTHROPIC_API_KEY in .env)
+# Live Method C (DeepSeek + evidence verifier; requires DEEPSEEK_API_KEY in .env)
 python -m ioculus run data\raw\dev\qakbot_29f25586761f.json
 python -m ioculus run data\raw\dev
 

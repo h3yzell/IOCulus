@@ -1,8 +1,9 @@
-"""LLM classifier (Method C) using Claude Haiku with structured JSON output.
+"""LLM classifier (Method C) using DeepSeek (or Claude Haiku) with structured JSON output.
 
 For each candidate extracted by the deterministic parser, this module:
 1. Builds a bounded behavioural context slice (`ioculus.context.build_context`).
-2. Sends the candidate + context to Claude Haiku with temperature=0.0.
+2. Sends the candidate + context to the LLM (`deepseek-chat` by default) with
+   temperature=0.0 and native JSON mode (`response_format={"type": "json_object"}`).
 3. Parses the structured JSON response (`label`, `rationale`, `evidence`).
 4. Verifies every cited path and snippet against the original report
    (`ioculus.verifier.verify_prediction`).
@@ -32,9 +33,10 @@ from .parser import extract, load_report
 from .verifier import verify_prediction
 
 PROMPT_VERSION = "v1"
-DEFAULT_MODEL = "claude-3-5-haiku-latest"
+DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 512
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -116,10 +118,68 @@ def load_dotenv(dotenv_path: Path = Path(".env")) -> None:
             os.environ[k] = v
 
 
-def call_claude_haiku(
+def _resolve_model(model: str | None = None, mock: bool = False) -> str:
+    """Determine which model identifier to use based on flags and `.env`."""
+    load_dotenv()
+    if model:
+        return model
+    env_model = os.environ.get("IOCULUS_MODEL", "").strip()
+    if env_model:
+        return env_model
+    if mock:
+        return "mock-deepseek"
+    if os.environ.get("DEEPSEEK_API_KEY", "").strip():
+        return "deepseek-chat"
+    if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        return "claude-3-5-haiku-latest"
+    return DEFAULT_MODEL
+
+
+def call_deepseek(
     system_prompt: str,
     user_prompt: str,
     model: str = DEFAULT_MODEL,
+    temperature: float = DEFAULT_TEMPERATURE,
+) -> str:
+    """Call DeepSeek OpenAI-compatible Chat Completions API in native JSON mode."""
+    load_dotenv()
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "DEEPSEEK_API_KEY is not set. Add DEEPSEEK_API_KEY=... to your .env file "
+            "or run with --mock for offline testing."
+        )
+    api_url = os.environ.get("DEEPSEEK_API_URL", DEEPSEEK_API_URL).strip()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": DEFAULT_MAX_TOKENS,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    resp = requests.post(api_url, headers=headers, json=payload, timeout=45)
+    if resp.status_code != 200:
+        raise RuntimeError(f"DeepSeek API HTTP {resp.status_code}: {resp.text[:300]}")
+
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"DeepSeek API returned no choices: {data}")
+    msg = choices[0].get("message") or {}
+    return str(msg.get("content") or "").strip()
+
+
+def call_claude_haiku(
+    system_prompt: str,
+    user_prompt: str,
+    model: str = "claude-3-5-haiku-latest",
     temperature: float = DEFAULT_TEMPERATURE,
 ) -> str:
     """Call Anthropic Messages API via HTTPS and return the assistant text."""
@@ -153,6 +213,18 @@ def call_claude_haiku(
     content_blocks = data.get("content") or []
     texts = [b.get("text", "") for b in content_blocks if isinstance(b, dict) and b.get("type") == "text"]
     return "\n".join(texts).strip()
+
+
+def call_llm(
+    system_prompt: str,
+    user_prompt: str,
+    model: str = DEFAULT_MODEL,
+    temperature: float = DEFAULT_TEMPERATURE,
+) -> str:
+    """Route to Anthropic if model starts with 'claude', otherwise DeepSeek."""
+    if model.lower().startswith("claude"):
+        return call_claude_haiku(system_prompt, user_prompt, model, temperature)
+    return call_deepseek(system_prompt, user_prompt, model, temperature)
 
 
 def mock_llm_caller(
@@ -213,9 +285,8 @@ def classify_candidate(
     mock: bool = False,
 ) -> Prediction:
     """Classify a single candidate from its `CandidateContext` and optionally verify it."""
-    load_dotenv()
-    chosen_model = model or os.environ.get("IOCULUS_MODEL") or ("mock-haiku" if mock else DEFAULT_MODEL)
-    active_caller = caller or (mock_llm_caller if mock else call_claude_haiku)
+    chosen_model = _resolve_model(model, mock=mock)
+    active_caller = caller or (mock_llm_caller if mock else call_llm)
 
     user_prompt = (
         "Classify the following candidate IoC and cite exact `[path]` and `snippet` "
@@ -279,8 +350,7 @@ def classify_report(
     if extraction is None:
         extraction = extract(report, report_file)
 
-    load_dotenv()
-    chosen_model = model or os.environ.get("IOCULUS_MODEL") or ("mock-haiku" if mock else DEFAULT_MODEL)
+    chosen_model = _resolve_model(model, mock=mock)
     cand_map = {(c.type, c.value): c for c in extraction.candidates}
 
     predictions: list[Prediction] = []
