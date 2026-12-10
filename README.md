@@ -1,6 +1,6 @@
 # IOCulus
 
-**AI-Powered IOC Extraction from Malware Sandbox Reports**
+**IOCulus: LLM-Driven Indicator of Compromise Extraction from Sandbox Reports**
 Final Year Project, Bachelor of Computer Science, IIUM - Nabil Alif bin Azmi & Mukhriz bin Faizal Ibrahim
 
 IOCulus is a Python command-line prototype that reads CAPEv2 malware sandbox reports (JSON),
