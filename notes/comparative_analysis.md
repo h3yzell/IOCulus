@@ -4,7 +4,7 @@ This document compares **IOCulus** ([README.md](../README.md)) against the **fou
 
 1. **`idaholab/cape2stix`** — deterministic CAPEv2-to-STIX conversion (mirrors IOCulus **Baseline A**).
 2. **MISP + CAPEv2/Cuckoo Importers & `misp-warninglists`** — deterministic sandbox extraction plus static allowlist filtering (mirrors IOCulus **Baseline B**, planned for Week 8).
-3. **CG-CTI (Kekatos et al., 2026)** — the closest academic CAPEv2-to-STIX pipeline with confidence gating and grounded LLM summarization.
+3. **CG-CTI (Kekatos et al., 2026)** — the closest academic CAPEv2-to-STIX pipeline with confidence gating and grounded LLM summarisation.
 4. **IntelEX (Xu et al., 2024)** — LLM-driven CTI extraction using probabilistic **LLM-as-a-judge** filtering, contrasting directly with IOCulus's deterministic evidence verifier ([verifier.py](../ioculus/verifier.py)).
 
 ---
@@ -14,8 +14,8 @@ This document compares **IOCulus** ([README.md](../README.md)) against the **fou
 | System | Type | Input Source | Core Method | Benign / Dual-Use Noise Filtering | Evidence / Hallucination Verification | Prompt-Injection Guard | Output Format | Open & Reproducible |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **IOCulus (Ours)** | FYP Research Prototype | CAPEv2 JSON (Avast-CTU) | Hybrid: deterministic parser + bounded context slicer + LLM 3-way classifier | Contextual 3-way (`malicious` / `benign` / `uncertain`) vs. Baselines A & B | **Deterministic**: all-citations-must-pass JSONPath + substring check; fails to `uncertain` | **Yes** (`<untrusted_report_data>` boundary + regex/tag guard) | Validated STIX 2.1 + `Note` provenance + audit JSON | Yes (CLI + mock mode) |
-| **CG-CTI** (Kekatos et al., 2026) | Academic (CRITIS 2026) | CAPEv2 + critical-infra sensors | Deterministic STIX conversion + KG corroboration + LLM summarization | Cross-source confidence qualification & enforcement gating | Grounded LLM summary (claims must cite STIX object or marked unsupported) | Not reported | STIX 2.1 + KG + grounded narrative | Partial (consortium project) |
-| **`idaholab/cape2stix`** (INL) | Open-Source Tool | CAPEv2 JSON | Deterministic schema/rule mapping | None (maps raw sandbox artifacts directly) | N/A (deterministic) | N/A | STIX 2.1 | Yes (archived GitHub) |
+| **CG-CTI** (Kekatos et al., 2026) | Academic (CRITIS 2026) | CAPEv2 + critical-infra sensors | Deterministic STIX conversion + KG corroboration + LLM summarisation | Cross-source confidence qualification & enforcement gating | Grounded LLM summary (claims must cite STIX object or marked unsupported) | Not reported | STIX 2.1 + KG + grounded narrative | Partial (consortium project) |
+| **`idaholab/cape2stix`** (INL) | Open-Source Tool | CAPEv2 JSON | Deterministic schema/rule mapping | None (maps raw sandbox artefacts directly) | N/A (deterministic) | N/A | STIX 2.1 | Yes (archived GitHub) |
 | **MISP + CAPEv2/Cuckoo & Warninglists** | Open-Source Operational Stack | CAPEv2 / Cuckoo JSON | Deterministic import (`misp.py` / `cuckoo_import.py`) + static allowlists | Static lists (`misp-warninglists`: Cloudflare, Google, Akamai, etc.) | N/A (deterministic) | N/A | MISP events (exportable to STIX) | Yes |
 | **IntelEX** (Xu et al., 2024) | Academic (`arXiv:2412.10872`) | Unstructured CTI reports | LLM attack-level extraction + **LLM-as-a-judge** | Probabilistic LLM judge filters extraction noise | **Probabilistic** (LLM-as-a-judge) | Not reported | Structured attack-level CTI | Research code |
 
@@ -24,14 +24,14 @@ This document compares **IOCulus** ([README.md](../README.md)) against the **fou
 ## System-by-System Comparison
 
 ### 1. CG-CTI — *From Sandbox to Enforcement* (Kekatos et al., CRITIS 2026, `arXiv:2610.07310`)
-CG-CTI is the closest academic peer to IOCulus. Developed under the CYBERGUARD consortium, it converts CAPEv2 sandbox outputs into STIX 2.1, correlates them in a knowledge graph alongside critical-infrastructure sensor telemetry, and assigns each object a confidence status based on provenance, cross-source corroboration, and observation durability. Only corroborated intelligence passes the gate for automated blocking; lower-confidence items are routed to analysts. It also includes a grounded LLM summarization stage where every statement must cite a supporting intelligence object or be flagged as unsupported.
+CG-CTI is the closest academic peer to IOCulus. Developed under the CYBERGUARD consortium, it converts CAPEv2 sandbox outputs into STIX 2.1, correlates them in a knowledge graph alongside critical-infrastructure sensor telemetry, and assigns each object a confidence status based on provenance, cross-source corroboration, and observation durability. Only corroborated intelligence passes the gate for automated blocking; lower-confidence items are routed to analysts. It also includes a grounded LLM summarisation stage where every statement must cite a supporting intelligence object or be flagged as unsupported.
 
-* **How IOCulus differs:** CG-CTI relies on external multi-sensor corroboration to separate reliable indicators from noise and uses its LLM *after* conversion for narrative summarization. IOCulus operates in a self-contained single-report setting and puts the LLM *inline* on individual candidate IoCs, using bounded, cross-referenced CAPEv2 behavioural context ([context.py](../ioculus/context.py)) to disambiguate benign infrastructure (e.g., Let's Encrypt `x1.c.lencr.org`) and dual-use reconnaissance (`www.ip-adress.com`) from C2 servers—backed by a deterministic JSONPath verifier before STIX export.
+* **How IOCulus differs:** CG-CTI relies on external multi-sensor corroboration to separate reliable indicators from noise and uses its LLM *after* conversion for narrative summarisation. IOCulus operates in a self-contained single-report setting and puts the LLM *inline* on individual candidate IoCs, using bounded, cross-referenced CAPEv2 behavioural context ([context.py](../ioculus/context.py)) to disambiguate benign infrastructure (e.g., Let's Encrypt `x1.c.lencr.org`) and dual-use reconnaissance (`www.ip-adress.com`) from C2 servers—backed by a deterministic JSONPath verifier before STIX export.
 
 ### 2. `idaholab/cape2stix` (Idaho National Laboratory)
 An open-source utility (Zachary Priest, [github.com/idaholab/cape2stix](https://github.com/idaholab/cape2stix), now archived) built specifically to translate CAPEv2 sandbox reports and extracted malware configs into STIX 2.1 bundles for Threat Intelligence Platforms and graph databases.
 
-* **How IOCulus differs:** `cape2stix` performs purely deterministic structural translation. Conceptually, it corresponds to IOCulus's **Baseline A**: if a sandbox VM contacts a benign Google IP (`172.217.23.227`) or Akamai CDN during execution, deterministic conversion exports it without evaluating behavioural intent. IOCulus explicitly measures how much precision improves when contextual LLM classification and deterministic evidence verification sit between parsing and STIX serialization.
+* **How IOCulus differs:** `cape2stix` performs purely deterministic structural translation. Conceptually, it corresponds to IOCulus's **Baseline A**: if a sandbox VM contacts a benign Google IP (`172.217.23.227`) or Akamai CDN during execution, deterministic conversion exports it without evaluating behavioural intent. IOCulus explicitly measures how much precision improves when contextual LLM classification and deterministic evidence verification sit between parsing and STIX serialisation.
 
 ### 3. MISP + CAPEv2/Cuckoo Importers & `misp-warninglists`
 In operational SOC workflows, the standard open-source baseline uses CAPEv2's built-in MISP reporting module (`modules/reporting/misp.py`) or `MISP/misp-modules` (`cuckoo_import.py`) to extract hashes, IPs, domains, and URLs into MISP, then suppresses known false positives with `MISP/misp-warninglists` (curated JSON lists of public DNS resolvers, cloud IP ranges, top domains, and RFC1918 blocks).
@@ -56,7 +56,7 @@ None of the four comparators combines all four properties in a single open, sing
 
 ### Honest Limitations / Trade-offs
 * **Single-Report Context vs. Multi-Sensor Corroboration:** Unlike CG-CTI, IOCulus judges each indicator from a single CAPEv2 report without cross-source sensor correlation or live threat-feed lookups.
-* **Atomic IoCs vs. Broader Artifacts & Attack Graphs:** IOCulus exports STIX 2.1 `Indicator`, `Identity`, and `Note` objects for four core IoC types (IP, domain, URL, SHA-256) across Emotet and Qakbot, whereas `cape2stix` also maps host artifacts (mutexes, registry keys) and IntelEX targets higher-level attack-step semantics.
+* **Atomic IoCs vs. Broader Artefacts & Attack Graphs:** IOCulus exports STIX 2.1 `Indicator`, `Identity`, and `Note` objects for four core IoC types (IP, domain, URL, SHA-256) across Emotet and Qakbot, whereas `cape2stix` also maps host artefacts (mutexes, registry keys) and IntelEX targets higher-level attack-step semantics.
 
 ---
 
