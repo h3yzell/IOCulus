@@ -41,7 +41,7 @@ An open-source utility (Zachary Priest, [github.com/idaholab/cape2stix](https://
 #### MISP + CAPEv2/Cuckoo Importers & `misp-warninglists`
 In real SOC workflows, the standard open-source setup uses CAPEv2's built-in MISP reporting module (`modules/reporting/misp.py`) or `MISP/misp-modules` (`cuckoo_import.py`) to extract hashes, IPs, domains, and URLs into MISP, then filters false positives with `MISP/misp-warninglists` (curated JSON lists of public DNS resolvers, cloud IP ranges, top domains, and RFC1918 blocks).
 
-* **How IOCulus differs:** This exact stack is what IOCulus's **Baseline B** models and benchmarks against. Static warning lists catch well-known shared infrastructure quickly and cheaply, but they are brittle: they require continuous maintenance, miss less-common benign services, and cannot make nuanced calls on dual-use services (e.g., a legitimate "what-is-my-IP" site abused by Qakbot) that warrant an `uncertain` label for analyst review rather than silent dropping or blind blocking.
+* **How IOCulus differs:** This exact stack is what IOCulus's **Baseline B** (planned for Week 8) is designed to model and benchmark against. Static warning lists catch well-known shared infrastructure quickly and cheaply, but they are brittle: they require continuous maintenance, miss less-common benign services, and cannot make nuanced calls on dual-use services (e.g., a legitimate "what-is-my-IP" site abused by Qakbot) that warrant an `uncertain` label for analyst review rather than silent dropping or blind blocking.
 
 #### Commercial Enterprise Sandboxes: VMRay & Joe Sandbox
 Commercial platforms explicitly distinguish raw **analysis artifacts** from high-confidence **IoCs**. VMRay uses hypervisor-level monitoring and proprietary **VMRay Threat Identifiers (VTIs)** to score behaviors and strip out OS noise before exporting clean STIX 2.1 feeds. Joe Sandbox combines static/dynamic heuristics (YARA, Sigma, Suricata) with generative AI summarization to contextualize anomalies before indicator export.
@@ -85,12 +85,12 @@ These two systems represent the pre-LLM evolution of automated IoC extraction fr
 ### 4. LLM & ML Systems on CAPEv2 / Avast-CTU Data (Same Dataset, Different Task)
 
 #### BEACON (Perera & Jiang, Sep 2025, `arXiv:2509.14519`)
-Uses the exact same **Avast-CTU Public CAPEv2 Dataset** as IOCulus. BEACON converts raw CAPEv2 behavioral logs into dense LLM text embeddings (using Gemini embedding models) and feeds them into a 1D CNN for malware family classification. (Related work like **MicroscoPE**, 2026, similarly uses Hierarchical Multiple Instance Learning on Avast-CTU CAPEv2 JSON.)
+Uses the exact same **Avast-CTU Public CAPEv2 Dataset** as IOCulus. BEACON converts raw CAPEv2 behavioural logs into dense LLM text embeddings (using Gemini embedding models) and feeds them into a 1D CNN for malware family classification. (Related work like **MicroscoPE**, 2026, similarly uses Hierarchical Multiple Instance Learning on Avast-CTU CAPEv2 JSON.)
 
 * **How IOCulus differs:** BEACON answers a *sample-level* question ("Which malware family does this binary belong to?"). IOCulus answers an *indicator-level* CTI question ("Given this report, which specific IPs, domains, URLs, and dropped hashes are malicious enough to share as STIX 2.1 indicators, and what verbatim evidence proves it?").
 
 #### IcePorge / CAPEv2 AI Analysis (`github.com/IcePorge`)
-An open-source extension that wires CAPEv2 directly to AWS Bedrock (Claude) or local Ollama models to produce automated static/dynamic behavioral summaries cached as `llm_analysis.json`.
+An open-source extension that wires CAPEv2 directly to AWS Bedrock (Claude) or local Ollama models to produce automated static/dynamic behavioural summaries cached as `llm_analysis.json`.
 
 * **How IOCulus differs:** Community LLM plugins for CAPEv2 treat the LLM as a general report summarizer. They lack bounded per-candidate cross-referenced context slicing ([context.py](../ioculus/context.py)), explicit prompt-injection sanitization for untrusted strings embedded by malware authors, deterministic evidence verification, and validated STIX 2.1 output.
 
@@ -103,17 +103,18 @@ Looking across all ten comparators, existing work splits into three disconnected
 1. **Unstructured CTI-to-STIX tools** (iACE, CyNER, aCTIon, IntelEX, AZERG) work on clean, human-curated threat blogs rather than noisy dynamic sandbox telemetry.
 2. **Sandbox-to-CTI converters** (`cape2stix`, MISP importers + warning lists) handle CAPEv2 JSON directly, but rely on unfiltered mapping or brittle static allowlists that cannot reason about behavioural context or dual-use infrastructure.
 3. **Sandbox ML/LLM tools** (BEACON, IcePorge) ingest CAPEv2/Avast-CTU reports, but output sample-level family labels or unverified narrative summaries rather than grounded, shareable STIX 2.1 indicators.
-4. Even the closest peer (**CG-CTI**, 2026) depends on multi-source enterprise infrastructure telemetry for confidence scoring and leaves the LLM at the summarization layer rather than per-candidate disambiguation.
+
+Even the closest peer (**CG-CTI**, 2026) depends on multi-source enterprise infrastructure telemetry for confidence scoring and leaves the LLM at the summarization layer rather than per-candidate disambiguation.
 
 IOCulus sits directly at the intersection of these gaps by combining **four design properties rarely found together in open research**:
 * **Behavioural disambiguation of sandbox noise** (3-way `malicious` / `benign` / `uncertain` classification using bounded, cross-referenced CAPEv2 context).
 * **Deterministic anti-hallucination verification** (all-citations-must-pass JSONPath + substring check that automatically downgrades ungrounded predictions to `uncertain` before STIX export).
 * **Adversarial input hardening** (explicit `<untrusted_report_data>` XML delimiters, control-char stripping, and prompt-injection pattern detection on malware-controlled strings).
-* **Controlled A / B / C ablation** (directly benchmarking LLM classification against both deterministic extraction and MISP warning lists on the exact same candidate set).
+* **Controlled A / B / C ablation design** (benchmarking LLM classification against both deterministic extraction and planned MISP warning-list filtering on the exact same candidate set).
 
 ### Honest Limitations / Trade-offs
 A balanced comparative analysis also notes where other systems go further than IOCulus:
-* **Atomic IoCs vs. Full Attack Graphs:** Unlike AZERG, aCTIon, or LADDER, IOCulus exports `Indicator`, `Identity`, and `Note` objects rather than full STIX SDO/SRO graphs (`attack-pattern`, `threat-actor`, MITRE ATT&CK relationships).
+* **Atomic IoCs vs. Full Attack Graphs:** Unlike AZERG or aCTIon, IOCulus exports `Indicator`, `Identity`, and `Note` objects rather than full STIX SDO/SRO graphs (`attack-pattern`, `threat-actor`, MITRE ATT&CK relationships).
 * **Single-Report Context vs. Cross-Source Corroboration:** Unlike CG-CTI or commercial platforms with global prevalence telemetry (VMRay, ANY.RUN), IOCulus judges each indicator using only one CAPEv2 report at a time (without live threat-feed lookups or multi-sandbox correlation).
 * **Scope of Malware Families & IoC Types:** Evaluation currently targets two banking trojan families (Emotet and Qakbot) and four core indicator types (IP, domain, URL, SHA-256), whereas full sandbox parsers like `cape2stix` also serialize host artifacts such as mutexes and registry keys.
 
@@ -131,3 +132,4 @@ A balanced comparative analysis also notes where other systems go further than I
 8. **Priest, Z. / Idaho National Laboratory.** *cape2stix: Convert CAPEv2 reports to STIX 2.1*. [github.com/idaholab/cape2stix](https://github.com/idaholab/cape2stix).
 9. **MISP Project.** *MISP Warninglists & MISP Modules (`cuckoo_import`)*. [github.com/MISP/misp-warninglists](https://github.com/MISP/misp-warninglists).
 10. **Avast & CTU Prague (2022).** *Avast-CTU Public CAPE Dataset*. [github.com/avast/avast-ctu-cape-dataset](https://github.com/avast/avast-ctu-cape-dataset).
+11. **IcePorge.** *CAPEv2 AI Analysis Extension*. [github.com/IcePorge](https://github.com/IcePorge).
