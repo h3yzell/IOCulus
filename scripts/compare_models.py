@@ -46,13 +46,62 @@ from ioculus.models import Prediction
 from ioculus.stix_export import exportable
 
 DEFAULT_MODELS = [
-    "deepseek-chat",
-    "gpt-4o-mini",
-    "claude-3-5-haiku-latest",
-    "gemini-2.5-flash",
+    "deepseek-flash",
+    "claude-haiku-5-5",
+    "gpt-5.4-mini",
+    "qwen4-35b-a3b",
 ]
 DEFAULT_COMPARE_DIR = Path("data") / "processed" / "comparisons"
 DEFAULT_REPORT_PATH = Path("data") / "sample_qakbot.json"
+
+# Standard on-demand rates in USD per 1M tokens (or gpu_hourly_usd for self-hosted Colab).
+# DeepSeek rates reflect off-peak standard pricing (peak is 2x); Anthropic/OpenAI are standard on-demand.
+MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
+    "deepseek-flash": {"input": 0.15, "cached_input": 0.003, "output": 0.60},
+    "deepseek-v4-pro": {"input": 0.66, "cached_input": 0.022, "output": 1.98},
+    "deepseek-chat": {"input": 0.15, "cached_input": 0.003, "output": 0.60},
+    "gpt-4o-mini": {"input": 0.15, "cached_input": 0.075, "output": 0.60},
+    "gpt-4.1-mini": {"input": 0.40, "cached_input": 0.10, "output": 1.60},
+    "gpt-5.4-nano": {"input": 0.20, "cached_input": 0.02, "output": 1.25},
+    "gpt-5.4-mini": {"input": 0.75, "cached_input": 0.075, "output": 4.50},
+    "gpt-5.4": {"input": 2.50, "cached_input": 0.25, "output": 15.00},
+    "claude-haiku-5-5": {"input": 0.10, "cached_input": 0.01, "output": 0.50},
+    "claude-haiku-4-5-20251001": {"input": 1.00, "cached_input": 0.10, "output": 5.00},
+    "claude-3-5-haiku-latest": {"input": 0.80, "cached_input": 0.08, "output": 4.00},
+    "claude-sonnet-5-5": {"input": 2.00, "cached_input": 0.10, "output": 10.00},
+    "claude-opus-5-5": {"input": 4.00, "cached_input": 0.20, "output": 20.00},
+    "gemini-2.5-flash": {"input": 0.30, "cached_input": 0.03, "output": 2.50},
+    "qwen4-35b-a3b": {"input": 0.0, "cached_input": 0.0, "output": 0.0, "gpu_hourly_usd": 0.11},
+}
+
+
+def estimate_model_cost(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cached_input_tokens: int = 0,
+    elapsed_seconds: float = 0.0,
+) -> float:
+    """Estimate USD cost for a model run using token pricing or Colab GPU hourly rate."""
+    key = model.strip()
+    pricing = MODEL_PRICING_USD_PER_1M.get(key)
+    if pricing is None:
+        low = key.lower()
+        for k, v in MODEL_PRICING_USD_PER_1M.items():
+            if k in low:
+                pricing = v
+                break
+    if not pricing:
+        return 0.0
+    if pricing.get("gpu_hourly_usd"):
+        return round((elapsed_seconds / 3600.0) * pricing["gpu_hourly_usd"], 6)
+    uncached_in = max(0, input_tokens - cached_input_tokens)
+    cost = (
+        (uncached_in / 1_000_000.0) * pricing["input"]
+        + (cached_input_tokens / 1_000_000.0) * pricing["cached_input"]
+        + (output_tokens / 1_000_000.0) * pricing["output"]
+    )
+    return round(cost, 6)
 
 
 def _parse_models_arg(raw_models: list[str] | None) -> list[str]:
@@ -123,8 +172,9 @@ def _summarise_model(
     baseline_preds: dict[tuple[str, str, str], Prediction],
     num_reports: int,
     elapsed_seconds: float,
+    ground_truth: dict[tuple[str, str, str], str] | None = None,
 ) -> dict[str, Any]:
-    """Compute aggregate metrics for one model across all evaluated candidates."""
+    """Compute aggregate performance, verification, and cost metrics for one model."""
     preds = list(preds_by_key.values())
     total = len(preds)
     counts = {"malicious": 0, "benign": 0, "uncertain": 0}
@@ -132,6 +182,9 @@ def _summarise_model(
     verified_false = 0
     errors = 0
     stix_exported = 0
+    input_tokens = 0
+    output_tokens = 0
+    cached_input_tokens = 0
 
     for p in preds:
         counts[p.label] = counts.get(p.label, 0) + 1
@@ -143,6 +196,9 @@ def _summarise_model(
             errors += 1
         if exportable(p):
             stix_exported += 1
+        input_tokens += p.input_tokens or 0
+        output_tokens += p.output_tokens or 0
+        cached_input_tokens += p.cached_input_tokens or 0
 
     agreed = sum(
         1
@@ -152,8 +208,16 @@ def _summarise_model(
     agreement_pct = round((agreed / total) * 100, 1) if total else 0.0
     verify_rate = round((verified_true / total) * 100, 1) if total else 0.0
     sec_per_cand = round(elapsed_seconds / total, 3) if total else 0.0
+    est_cost = estimate_model_cost(
+        model=model,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=cached_input_tokens,
+        elapsed_seconds=elapsed_seconds,
+    )
+    cost_per_report = est_cost / num_reports if num_reports else 0.0
 
-    return {
+    summary: dict[str, Any] = {
         "model": model,
         "provider": detect_provider(model),
         "reports": num_reports,
@@ -169,7 +233,29 @@ def _summarise_model(
         "agreement_vs_first_pct": agreement_pct,
         "elapsed_seconds": round(elapsed_seconds, 3),
         "sec_per_candidate": sec_per_cand,
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "est_cost_usd": est_cost,
+        "cost_per_1k_reports_usd": round(cost_per_report * 1000.0, 2),
+        "cost_per_10k_reports_usd": round(cost_per_report * 10000.0, 2),
     }
+    if ground_truth:
+        evaluated = [k for k in preds_by_key if k in ground_truth]
+        correct = sum(1 for k in evaluated if preds_by_key[k].label == ground_truth[k])
+        acc_pct = round((correct / len(evaluated)) * 100, 1) if evaluated else 0.0
+        tp = sum(1 for k in evaluated if preds_by_key[k].label == "malicious" and ground_truth[k] == "malicious")
+        fp = sum(1 for k in evaluated if preds_by_key[k].label == "malicious" and ground_truth[k] != "malicious")
+        fn = sum(1 for k in evaluated if preds_by_key[k].label != "malicious" and ground_truth[k] == "malicious")
+        mal_prec = round((tp / (tp + fp)) * 100, 1) if (tp + fp) else 0.0
+        mal_rec = round((tp / (tp + fn)) * 100, 1) if (tp + fn) else 0.0
+        mal_f1 = round((2 * mal_prec * mal_rec) / (mal_prec + mal_rec), 1) if (mal_prec + mal_rec) else 0.0
+        summary["accuracy_pct"] = acc_pct
+        summary["malicious_precision_pct"] = mal_prec
+        summary["malicious_recall_pct"] = mal_rec
+        summary["malicious_f1_pct"] = mal_f1
+    return summary
 
 
 def _write_comparison_csv(
@@ -229,6 +315,7 @@ def run_comparison(
     temperature: float = DEFAULT_TEMPERATURE,
     mock: bool = False,
     caller: LlmCaller | None = None,
+    ground_truth: dict[tuple[str, str, str], str] | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Run Method C across `models` on `report_files` and save comparison artifacts."""
     stamp = run_name or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -273,6 +360,7 @@ def run_comparison(
             baseline_preds=baseline_preds,
             num_reports=len(report_files),
             elapsed_seconds=elapsed_by_model[m],
+            ground_truth=ground_truth,
         )
         for m in models
     ]
@@ -311,6 +399,9 @@ def print_summary_table(summaries: list[dict[str, Any]], console: Console | None
         "STIX",
         "Agree",
         "Time (s)",
+        "Tokens",
+        "Cost ($)",
+        "$/1k Rpts",
     ):
         table.add_column(col)
 
@@ -327,6 +418,9 @@ def print_summary_table(summaries: list[dict[str, Any]], console: Console | None
             str(s["stix_exported"]),
             f"{s['agreement_vs_first_pct']}%",
             str(s["elapsed_seconds"]),
+            str(s.get("total_tokens", 0)),
+            f"${s.get('est_cost_usd', 0.0):.5f}",
+            f"${s.get('cost_per_1k_reports_usd', 0.0):.2f}",
         )
     out.print(table)
 
@@ -343,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--models",
         action="append",
-        help="comma-separated or repeated model names (default: deepseek-chat,gpt-4o-mini,claude-3-5-haiku-latest,gemini-2.5-flash)",
+        help="comma-separated or repeated model names (default: deepseek-flash,claude-haiku-5-5,gpt-5.4-mini,qwen4-35b-a3b)",
     )
     ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     ap.add_argument("--mock", action="store_true", help="run offline deterministic mock caller")

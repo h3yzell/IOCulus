@@ -3,7 +3,12 @@ import csv
 import json
 from pathlib import Path
 
-from scripts.compare_models import _parse_models_arg, main as compare_main, run_comparison
+from scripts.compare_models import (
+    _parse_models_arg,
+    estimate_model_cost,
+    main as compare_main,
+    run_comparison,
+)
 from tests.test_classifier import SAMPLE_REPORT
 
 
@@ -75,3 +80,38 @@ def test_compare_cli_check_keys_and_mock(monkeypatch, tmp_path):
     ])
     assert rc == 0
     assert (tmp_path / "out" / "dry" / "summary.json").is_file()
+
+
+def test_estimate_model_cost_and_ground_truth_scoring(tmp_path):
+    # Token-based cost: 1M uncached input ($0.15) + 0 output
+    assert estimate_model_cost("deepseek-flash", input_tokens=1_000_000, output_tokens=0) == 0.15
+    # Cached input discount: 500k uncached ($0.075) + 500k cached ($0.0015) + 100k output ($0.06)
+    assert estimate_model_cost(
+        "deepseek-flash",
+        input_tokens=1_000_000,
+        output_tokens=100_000,
+        cached_input_tokens=500_000,
+    ) == 0.1365
+    # Colab GPU time-based cost: 360s at $0.11/hr = $0.011
+    assert estimate_model_cost("qwen4-35b-a3b", input_tokens=500, output_tokens=50, elapsed_seconds=360.0) == 0.011
+
+    report_path = tmp_path / "sample.json"
+    report_path.write_text(json.dumps(SAMPLE_REPORT), encoding="utf-8")
+    gt = {
+        ("sample.json", "domain", "evil-c2.com"): "malicious",
+        ("sample.json", "ip", "93.184.216.34"): "malicious",
+        ("sample.json", "url", "http://evil-c2.com/gate.php"): "malicious",
+        ("sample.json", "sha256", "a" * 64): "malicious",
+        ("sample.json", "domain", "x1.c.lencr.org"): "benign",
+        ("sample.json", "domain", "www.ip-adress.com"): "uncertain",
+    }
+    _, summaries = run_comparison(
+        report_files=[report_path],
+        models=["deepseek-flash"],
+        out_dir=tmp_path / "cmp",
+        run_name="gt",
+        mock=True,
+        ground_truth=gt,
+    )
+    assert summaries[0]["accuracy_pct"] == 100.0
+    assert summaries[0]["malicious_f1_pct"] == 100.0

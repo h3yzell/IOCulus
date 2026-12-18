@@ -2,7 +2,7 @@
 
 For each candidate extracted by the deterministic parser, this module:
 1. Builds a bounded behavioural context slice (`ioculus.context.build_context`).
-2. Sends the candidate + context to the LLM (`deepseek-chat` by default) with
+2. Sends the candidate + context to the LLM (`deepseek-flash` by default) with
    temperature=0.0 and native JSON mode (`response_format={"type": "json_object"}`).
 3. Parses the structured JSON response (`label`, `rationale`, `evidence`).
 4. Verifies every cited path and snippet against the original report
@@ -19,7 +19,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -33,7 +35,7 @@ from .parser import extract, load_report
 from .verifier import verify_prediction
 
 PROMPT_VERSION = "v1"
-DEFAULT_MODEL = "deepseek-chat"
+DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 512
 DEFAULT_REASONING_MAX_TOKENS = 2048
@@ -151,6 +153,42 @@ class _LlmOutput(BaseModel):
 LlmCaller = Callable[[str, str, str, float], str]
 
 
+@dataclass(frozen=True)
+class UsageRecord:
+    """Token counts and latency captured from the most recent LLM API call."""
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    latency_seconds: float | None = None
+
+
+_LAST_USAGE = threading.local()
+
+
+def clear_last_usage() -> None:
+    """Reset the per-thread usage record before invoking a caller."""
+    _LAST_USAGE.record = None
+
+
+def get_last_usage() -> UsageRecord | None:
+    """Return the usage record from the most recent provider API call on this thread."""
+    return getattr(_LAST_USAGE, "record", None)
+
+
+def _set_last_usage(
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    cached_input_tokens: int | None = None,
+    latency_seconds: float | None = None,
+) -> None:
+    _LAST_USAGE.record = UsageRecord(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=cached_input_tokens,
+        latency_seconds=latency_seconds,
+    )
+
+
 def load_dotenv(dotenv_path: Path = Path(".env")) -> None:
     """Load key=value pairs from `.env` into `os.environ` if not already set."""
     if not dotenv_path.is_file():
@@ -217,9 +255,9 @@ def _resolve_model(model: str | None = None, mock: bool = False) -> str:
     if mock:
         return "mock-deepseek"
     if os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        return "deepseek-chat"
+        return "deepseek-flash"
     if os.environ.get("ANTHROPIC_API_KEY", "").strip():
-        return "claude-3-5-haiku-latest"
+        return "claude-haiku-5-5"
     return DEFAULT_MODEL
 
 
@@ -267,19 +305,45 @@ def call_openai_compatible(
             {"role": "user", "content": user_prompt},
         ],
     }
-    is_reasoning = api_model.lower().startswith(("o1", "o3", "o4", "deepseek-reasoner"))
-    if is_reasoning:
+    low_model = api_model.lower()
+    uses_completion_tokens = low_model.startswith(("o1", "o3", "o4", "gpt-5"))
+    is_deepseek_reasoning = low_model.startswith(("deepseek-reasoner", "deepseek-v4-pro"))
+    if uses_completion_tokens:
         payload["max_completion_tokens"] = DEFAULT_REASONING_MAX_TOKENS
+        if not low_model.startswith(("o1", "o3", "o4")):
+            payload["temperature"] = temperature
+    elif is_deepseek_reasoning or provider == "colab":
+        payload["max_tokens"] = DEFAULT_REASONING_MAX_TOKENS
+        payload["temperature"] = temperature
     else:
         payload["temperature"] = temperature
         payload["max_tokens"] = DEFAULT_MAX_TOKENS
 
-    req_timeout = 120 if provider == "colab" else 45
+    req_timeout = 180 if provider == "colab" else 45
+    t0 = time.perf_counter()
     resp = requests.post(api_url, headers=headers, json=payload, timeout=req_timeout)
+    if resp.status_code == 400 and "temperature" in payload and "temperature" in resp.text.lower():
+        payload.pop("temperature", None)
+        resp = requests.post(api_url, headers=headers, json=payload, timeout=req_timeout)
+    latency = round(time.perf_counter() - t0, 4)
     if resp.status_code != 200:
         raise RuntimeError(f"{cfg['label']} API HTTP {resp.status_code}: {resp.text[:300]}")
 
     data = resp.json()
+    usage = data.get("usage") or {}
+    timings = data.get("timings") or {}
+    in_tok = usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None else timings.get("prompt_n")
+    out_tok = usage.get("completion_tokens") if usage.get("completion_tokens") is not None else timings.get("predicted_n")
+    cached_tok = usage.get("prompt_cache_hit_tokens")
+    if cached_tok is None and isinstance(usage.get("prompt_tokens_details"), dict):
+        cached_tok = usage["prompt_tokens_details"].get("cached_tokens")
+    _set_last_usage(
+        input_tokens=int(in_tok) if in_tok is not None else None,
+        output_tokens=int(out_tok) if out_tok is not None else None,
+        cached_input_tokens=int(cached_tok) if cached_tok is not None else None,
+        latency_seconds=latency,
+    )
+
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError(f"{cfg['label']} API returned no choices: {data}")
@@ -334,11 +398,23 @@ def call_gemini(
             "responseMimeType": "application/json",
         },
     }
+    t0 = time.perf_counter()
     resp = requests.post(api_url, headers=headers, json=payload, timeout=45)
+    latency = round(time.perf_counter() - t0, 4)
     if resp.status_code != 200:
         raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
 
     data = resp.json()
+    meta = data.get("usageMetadata") or {}
+    in_tok = meta.get("promptTokenCount")
+    out_tok = meta.get("candidatesTokenCount")
+    cached_tok = meta.get("cachedContentTokenCount")
+    _set_last_usage(
+        input_tokens=int(in_tok) if in_tok is not None else None,
+        output_tokens=int(out_tok) if out_tok is not None else None,
+        cached_input_tokens=int(cached_tok) if cached_tok is not None else None,
+        latency_seconds=latency,
+    )
     candidates = data.get("candidates") or []
     if not candidates:
         raise RuntimeError(f"Gemini API returned no candidates: {data}")
@@ -350,7 +426,7 @@ def call_gemini(
 def call_claude_haiku(
     system_prompt: str,
     user_prompt: str,
-    model: str = "claude-3-5-haiku-latest",
+    model: str = "claude-haiku-5-5",
     temperature: float = DEFAULT_TEMPERATURE,
 ) -> str:
     """Call Anthropic Messages API via HTTPS and return the assistant text."""
@@ -367,20 +443,41 @@ def call_claude_haiku(
         "anthropic-version": ANTHROPIC_VERSION,
         "content-type": "application/json",
     }
+    max_out = (
+        DEFAULT_REASONING_MAX_TOKENS
+        if any(tag in model.strip().lower() for tag in ("-5-", "-5.", "haiku-5", "sonnet-5", "opus-5", "fable-5"))
+        else DEFAULT_MAX_TOKENS
+    )
     payload = {
         "model": model,
-        "max_tokens": DEFAULT_MAX_TOKENS,
+        "max_tokens": max_out,
         "temperature": temperature,
         "system": system_prompt,
         "messages": [
             {"role": "user", "content": user_prompt},
         ],
     }
+    t0 = time.perf_counter()
     resp = requests.post(ANTHROPIC_API_URL, headers=headers, json=payload, timeout=45)
+    if resp.status_code == 400 and "temperature" in payload and "temperature" in resp.text.lower():
+        payload.pop("temperature", None)
+        resp = requests.post(ANTHROPIC_API_URL, headers=headers, json=payload, timeout=45)
+    latency = round(time.perf_counter() - t0, 4)
     if resp.status_code != 200:
         raise RuntimeError(f"Anthropic API HTTP {resp.status_code}: {resp.text[:300]}")
 
     data = resp.json()
+    usage = data.get("usage") or {}
+    in_tok = usage.get("input_tokens")
+    out_tok = usage.get("output_tokens")
+    cached_tok = usage.get("cache_read_input_tokens")
+    total_in_tok = (int(in_tok) + int(cached_tok or 0)) if in_tok is not None else None
+    _set_last_usage(
+        input_tokens=total_in_tok,
+        output_tokens=int(out_tok) if out_tok is not None else None,
+        cached_input_tokens=int(cached_tok) if cached_tok is not None else None,
+        latency_seconds=latency,
+    )
     content_blocks = data.get("content") or []
     texts = [b.get("text", "") for b in content_blocks if isinstance(b, dict) and b.get("type") == "text"]
     return "\n".join(texts).strip()
@@ -468,8 +565,15 @@ def classify_candidate(
         + format_context_for_prompt(ctx)
     )
 
+    clear_last_usage()
+    t0 = time.perf_counter()
     try:
         raw_reply = active_caller(SYSTEM_PROMPT, user_prompt, chosen_model, temperature)
+        usage = get_last_usage()
+        latency = round(
+            usage.latency_seconds if usage and usage.latency_seconds is not None else (time.perf_counter() - t0),
+            4,
+        )
         parsed = parse_llm_response(raw_reply)
         pred = Prediction(
             type=ctx.candidate.type,
@@ -480,8 +584,17 @@ def classify_candidate(
             evidence=parsed.evidence,
             model=chosen_model,
             prompt_version=PROMPT_VERSION,
+            input_tokens=usage.input_tokens if usage else None,
+            output_tokens=usage.output_tokens if usage else None,
+            cached_input_tokens=usage.cached_input_tokens if usage else None,
+            latency_seconds=latency,
         )
     except (ValueError, ValidationError, RuntimeError, requests.RequestException) as err:
+        usage = get_last_usage()
+        latency = round(
+            usage.latency_seconds if usage and usage.latency_seconds is not None else (time.perf_counter() - t0),
+            4,
+        )
         pred = Prediction(
             type=ctx.candidate.type,
             value=ctx.candidate.value,
@@ -493,6 +606,10 @@ def classify_candidate(
             verification_notes=[f"classifier error: {err}"],
             model=chosen_model,
             prompt_version=PROMPT_VERSION,
+            input_tokens=usage.input_tokens if usage else None,
+            output_tokens=usage.output_tokens if usage else None,
+            cached_input_tokens=usage.cached_input_tokens if usage else None,
+            latency_seconds=latency,
         )
         return pred
 
@@ -559,6 +676,9 @@ def classify_report(
             "label_counts": label_counts,
             "verified_true": sum(1 for p in predictions if p.verified is True),
             "verified_false": sum(1 for p in predictions if p.verified is False),
+            "input_tokens": sum(p.input_tokens or 0 for p in predictions),
+            "output_tokens": sum(p.output_tokens or 0 for p in predictions),
+            "cached_input_tokens": sum(p.cached_input_tokens or 0 for p in predictions),
             "elapsed_seconds": elapsed,
         }
         log_run_metadata(record, log_path=log_path)

@@ -48,7 +48,7 @@ METHOD_DESCRIPTIONS = {
     "C": "An LLM labels each candidate from behavioural context; every citation is checked.",
 }
 # Models offered in the sidebar (the same set scripts/compare_models.py compares).
-MODEL_CHOICES = (DEFAULT_MODEL, "gpt-4o-mini", "claude-3-5-haiku-latest", "gemini-2.5-flash")
+MODEL_CHOICES = (DEFAULT_MODEL, "claude-haiku-5-5", "gpt-5.4-mini", "qwen4-35b-a3b")
 
 LABELS = ("malicious", "benign", "uncertain")
 VERIFICATION_STATES = ("verified", "failed", "n/a")

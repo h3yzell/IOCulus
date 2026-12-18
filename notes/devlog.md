@@ -328,3 +328,32 @@
 - The parser keeps a URL like `http://evil-c2.com/gate.php?q=**bold**<img src=x ...>` verbatim,
   which confirms the UI must never render values as Markdown or HTML. In the browser test no
   element was injected and the payload showed as literal text.
+
+---
+
+## Sat 19 Dec 2026
+
+**Done**
+- Added per-call token usage (`input_tokens`, `cached_input_tokens`, `output_tokens`), latency
+  tracking, and business cost estimation (`MODEL_PRICING_USD_PER_1M`, `$/1k` and `$/10k` reports)
+  to `ioculus/models.py`, `ioculus/classifier.py`, and `scripts/compare_models.py`.
+- Fixed parameter compatibility for newer APIs: Claude 5.5 (`max_tokens=2048` + `temperature`
+  deprecation fallback), GPT-5 (`max_completion_tokens` + `temperature` fallback), and Colab
+  `qwen4-35b-a3b` (`max_tokens=2048`, `timeout=180`).
+- Ran live benchmarks across **12 LLMs** (DeepSeek, Anthropic, OpenAI, and `qwen4-35b-a3b`
+  served on Google Colab T4 GPU) plus **Baselines A & B** on 26 candidates (Qakbot + Emotet
+  with prompt-injection stress test).
+- Exported a 5-sheet Excel workbook (`notes/model_benchmark_results.xlsx`) and uploaded it to
+  Google Sheets, plus added `notes/model_benchmark.md`.
+
+**Decided (Winning Model per Provider)**
+- **DeepSeek (`deepseek-flash`, new default):** 96.2% accuracy, 1.98s/cand, $3.24 / 1K reports
+  (7.3x cheaper than `deepseek-v4-pro` at the same accuracy).
+- **Anthropic (`claude-haiku-5-5`):** 96.2% accuracy, 100% verified, 0 errors, $5.67 / 1K reports
+  (14x cheaper than `claude-sonnet-5-5`, 30x cheaper than `claude-opus-5-5`).
+- **OpenAI (`gpt-5.4-mini`):** 92.3% accuracy, 100% malicious F1, $19.61 / 1K reports (matches
+  `gpt-5.4` at 30% of the cost).
+- **Colab / Self-Hosted (`qwen4-35b-a3b`):** 88.5% accuracy, $0 API cost, 102.2s/cand on T4
+  (~$40.59 / 1K reports in Colab T4 compute) — viable for air-gapped or high-volume dedicated
+  L4/A100 deployments.
+- Updated `DEFAULT_MODEL`, `DEFAULT_MODELS`, `MODEL_CHOICES`, and `README.md`.

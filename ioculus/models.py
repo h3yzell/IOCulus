@@ -59,6 +59,10 @@ class Prediction(BaseModel):
     verification_notes: list[str] = Field(default_factory=list)
     model: str | None = None
     prompt_version: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    latency_seconds: float | None = None
 
     @model_validator(mode="before")
     @classmethod

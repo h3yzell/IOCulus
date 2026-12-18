@@ -23,7 +23,7 @@ CAPE report -> parser -> candidates -> baseline A / B or LLM (C) -> evidence ver
 ```
 
 > **Status (FYP1, Week 8):** parser, Baseline A, Baseline B (fixed rules + MISP warning
-> lists), context builder, multi-provider LLM classifier (Method C, DeepSeek `deepseek-chat`
+> lists), context builder, multi-provider LLM classifier (Method C, DeepSeek `deepseek-flash`
 > default), evidence verifier, STIX 2.1 export, the end-to-end `python -m ioculus run` CLI,
 > and a Streamlit web UI (`streamlit run app.py`) are working.
 
@@ -222,6 +222,19 @@ and load the `.stix.json` file.
 ```powershell
 python -m pytest -v
 ```
+
+---
+
+## Recommended Models by Provider
+
+Based on our multi-provider performance and business-cost benchmark ([summary](notes/model_benchmark.md), [5-sheet workbook](notes/model_benchmark_results.xlsx)):
+
+| Provider | Recommended Model | Role |
+|---|---|---|
+| **DeepSeek** | `deepseek-flash` *(default)* | Best overall unit economics (96.2% acc, 1.98s/cand, ~$3.24 / 1K reports) |
+| **Anthropic** | `claude-haiku-5-5` | Best US-cloud / zero-error option (96.2% acc, 100% verified, ~$5.67 / 1K reports) |
+| **OpenAI** | `gpt-5.4-mini` | Best OpenAI balance (92.3% acc, 100% Mal F1, ~$19.61 / 1K reports) |
+| **Colab / Self-Hosted** | `qwen4-35b-a3b` | Best air-gapped / open-weight option (88.5% acc, $0 API token cost) |
 
 ---
 
