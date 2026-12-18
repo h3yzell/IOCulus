@@ -238,3 +238,59 @@
   - Mukhriz: prompt tuning on the 20 dev reports, edge-case testing on large reports.
   - Both: write the annotation guideline and independently label 5 dev reports each.
 
+---
+
+## Fri 18 Dec 2026
+
+**Done**
+- Implemented **Baseline B** (`baseline_b` in `ioculus/baselines.py`): Baseline A minus the
+  candidates removed by fixed rules and MISP warning lists. Removed candidates are labelled
+  `benign`, all others `malicious`, in the same `Prediction` format as A and C
+  (`method = "B"`, `verified = None`). Every audit reason names the rule that decided:
+  - **B1** the analysed sample's own SHA-256 is always malicious (never filtered).
+  - **B2** the value is on an installed MISP warning list.
+  - **B3** the domain is (a subdomain of) a fixed benign hostname: Windows connectivity
+    check, time and update endpoints, and public CA revocation hosts (`FIXED_BENIGN_HOSTNAMES`).
+  - **B4** an IP or CNAME that the report only shows as the DNS answer (or
+    `network.domains` IP) of removed domains is removed too, repeated until nothing changes.
+  - **B5** a URL whose host is removed is removed too.
+- Wrote `ioculus/warninglists.py`: loads the official MISP `list.json` format and supports
+  all five match types (`cidr`, `hostname`, `string`, `substring`, `regex`), with MISP
+  `matching_attributes` mapped onto IOCulus IoC types. Lookups are indexed (105k CIDR
+  entries parse in 0.4 s; 11k lookups take 45 ms).
+- Wrote `scripts/update_warninglists.py`: downloads the selected lists from
+  `MISP/misp-warninglists` at one pinned commit into `ioculus/misp_warninglists/`, unchanged,
+  with a `manifest.json` (commit, download time, list versions, entry counts).
+- `python -m ioculus run <path> --method B` and `python -m ioculus.baselines b <folder>`.
+  Output in `data/processed/predictions/B/` and `data/processed/stix/B/`.
+- 23 new tests (95 in total): matcher semantics per list type, every B rule, CLI end-to-end,
+  installer (GitHub faked, no network).
+- Dry run of the fixed rules only (no MISP lists) on the 20 dev reports: 7 of 204 candidates
+  removed: the Let's Encrypt chain in `qakbot_29f25586761f` (`x1.c.lencr.org`, its two
+  CNAMEs, its IP and URL) and the Symantec CRL host `tl.symcb.com` with its IP in
+  `qakbot_c8c60c10dbab`.
+
+**Decided**
+- **B is binary**, as a filter: it never outputs `uncertain`. Dual-use services such as
+  `www.ip-adress.com`, which the annotation guideline labels `uncertain`, can only be
+  removed (benign) or kept (malicious) by B. This is the gap Method C targets.
+- **B4 needs every source domain to be removed.** An IP that answers for both a removed and
+  a kept domain stays malicious. An answer whose queried name the parser rejected is kept.
+- **Warning-list selection rule:** include shared, multi-tenant infrastructure that a
+  sandbox VM contacts by itself and where one address cannot identify an attacker (public
+  DNS resolvers, CRL/OCSP, CDN ranges, Windows endpoints, IP-lookup services, sinkholes,
+  empty-file hashes). Exclude cloud/hosting ranges (an IP there can be the attacker's own
+  server), dynamic DNS and URL shorteners (attacker-controlled names), popularity rankings
+  (contain compromised sites) and reserved ranges (already dropped by the parser).
+- **Pinned snapshot, committed to Git**, so both of us and the final eval run use identical
+  lists. B refuses to run without installed lists rather than silently falling back to
+  fixed rules only.
+- Fixed hostnames are written once from general knowledge of Windows and CA traffic and
+  are not tuned per report.
+
+**Next**
+- Run `python scripts/update_warninglists.py`, check every default list name exists in
+  the MISP repository, and commit `ioculus/misp_warninglists/`.
+- Run B on the 20 dev reports and compare with A: how many candidates each rule removes,
+  and which benign infrastructure is still missed (e.g. Google `172.217.x.x` IPs, which
+  have no DNS context).

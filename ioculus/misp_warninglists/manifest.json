@@ -1,0 +1,202 @@
+{
+  "source": "https://github.com/MISP/misp-warninglists",
+  "ref": "bef9bd812251ef20246b3550b52aa9aa35299a0a",
+  "commit": "bef9bd812251ef20246b3550b52aa9aa35299a0a",
+  "downloaded_at": "2026-12-18T09:23:04+00:00",
+  "lists": [
+    {
+      "slug": "akamai",
+      "name": "List of known Akamai IP ranges",
+      "version": "20261014",
+      "type": "cidr",
+      "category": "known",
+      "matching_attributes": [
+        "ip-src",
+        "ip-dst",
+        "domain|ip",
+        "ip-src|port",
+        "ip-dst|port"
+      ],
+      "entries": 346,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "cloudflare",
+      "name": "List of known Cloudflare IP ranges",
+      "version": "20261014",
+      "type": "cidr",
+      "category": "known",
+      "matching_attributes": [
+        "ip-src",
+        "ip-dst",
+        "domain|ip",
+        "ip-src|port",
+        "ip-dst|port"
+      ],
+      "entries": 22,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "crl-hostname",
+      "name": "CRL and OCSP domains",
+      "version": "20261210",
+      "type": "string",
+      "category": null,
+      "matching_attributes": [
+        "hostname",
+        "domain",
+        "domain|ip"
+      ],
+      "entries": 210,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "crl-ip",
+      "name": "CRL and OCSP IP addresses",
+      "version": "20261217",
+      "type": "cidr",
+      "category": null,
+      "matching_attributes": [
+        "ip-src",
+        "ip-dst",
+        "domain|ip",
+        "ip-src|port",
+        "ip-dst|port"
+      ],
+      "entries": 364,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "empty-hashes",
+      "name": "List of known hashes for empty files",
+      "version": "20200403",
+      "type": "string",
+      "category": null,
+      "matching_attributes": [
+        "md5",
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha512",
+        "filename|md5",
+        "filename|sha1",
+        "filename|sha224",
+        "filename|sha256",
+        "filename|sha512",
+        "ssdeep",
+        "filename|ssdeep"
+      ],
+      "entries": 6,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "fastly",
+      "name": "List of known Fastly IP address ranges",
+      "version": "20261123",
+      "type": "cidr",
+      "category": "known",
+      "matching_attributes": [
+        "ip-src",
+        "ip-dst",
+        "domain|ip",
+        "ip-src|port",
+        "ip-dst|port"
+      ],
+      "entries": 24,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "microsoft-win10-connection-endpoints",
+      "name": "List of known Windows 10 connection endpoints",
+      "version": "20261022",
+      "type": "hostname",
+      "category": null,
+      "matching_attributes": [
+        "domain",
+        "hostname",
+        "domain|ip"
+      ],
+      "entries": 123,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "public-dns-hostname",
+      "name": "List of known public DNS resolvers expressed as hostname",
+      "version": "20240615",
+      "type": "hostname",
+      "category": null,
+      "matching_attributes": [
+        "hostname",
+        "domain",
+        "url",
+        "domain|ip"
+      ],
+      "entries": 34783,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "public-dns-v4",
+      "name": "List of known IPv4 public DNS resolvers",
+      "version": "20260829",
+      "type": "cidr",
+      "category": null,
+      "matching_attributes": [
+        "ip-src",
+        "ip-dst",
+        "domain|ip",
+        "ip-src|port",
+        "ip-dst|port"
+      ],
+      "entries": 62780,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "public-dns-v6",
+      "name": "List of known IPv6 public DNS resolvers",
+      "version": "20260829",
+      "type": "cidr",
+      "category": null,
+      "matching_attributes": [
+        "ip-src",
+        "ip-dst",
+        "domain|ip",
+        "ip-src|port",
+        "ip-dst|port"
+      ],
+      "entries": 358,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "sinkholes",
+      "name": "List of known sinkholes",
+      "version": "20261014",
+      "type": "cidr",
+      "category": "known",
+      "matching_attributes": [
+        "ip-src",
+        "ip-dst",
+        "domain|ip",
+        "ip-src|port",
+        "ip-dst|port"
+      ],
+      "entries": 203,
+      "unparsed_entries": 0
+    },
+    {
+      "slug": "whats-my-ip",
+      "name": "List of known domains to know external IP",
+      "version": "20260809",
+      "type": "hostname",
+      "category": null,
+      "matching_attributes": [
+        "domain",
+        "hostname",
+        "domain|ip",
+        "uri",
+        "url"
+      ],
+      "entries": 234,
+      "unparsed_entries": 0
+    }
+  ]
+}

@@ -3,7 +3,8 @@
 Pipeline:
     CAPEv2 JSON report
       -> 1. Deterministic Parser (`ioculus.parser.extract`)
-      -> 2. Classification: Baseline A (`--method A`) or Claude Haiku LLM (`--method C`)
+      -> 2. Classification: Baseline A (`--method A`), Baseline B (`--method B`)
+            or the LLM classifier (`--method C`)
       -> 3. Evidence Verifier (`ioculus.verifier.verify_predictions`, for Method C)
       -> 4. Audit JSON output + STIX 2.1 bundle export (`ioculus.stix_export.build_bundle`)
 
@@ -11,12 +12,13 @@ Usage:
     python -m ioculus run data\\raw\\dev\\qakbot_29f25586761f.json --mock
     python -m ioculus run data\\raw\\dev\\qakbot_29f25586761f.json
     python -m ioculus run data\\raw\\dev --method C
+    python -m ioculus run data\\raw\\dev --method B
 """
 import argparse
 import sys
 from pathlib import Path
 
-from .baselines import baseline_a
+from .baselines import baseline_a, baseline_b
 from .classifier import DEFAULT_MODEL, DEFAULT_TEMPERATURE, LlmCaller, classify_report
 from .models import ExtractionResult, Prediction
 from .parser import extract, load_report
@@ -77,6 +79,8 @@ def run_report(
     # 2 & 3. Classification + Evidence Verification
     if method_up == "A":
         preds = baseline_a(extraction)
+    elif method_up == "B":
+        preds = baseline_b(extraction)
     elif method_up == "C":
         run_log = out_dir / "runs" / "run_log.jsonl"
         preds = classify_report(
@@ -91,7 +95,7 @@ def run_report(
             log_path=run_log,
         )
     else:
-        raise ValueError(f"Unsupported method {method!r} (expected 'A' or 'C')")
+        raise ValueError(f"Unsupported method {method!r} (expected 'A', 'B' or 'C')")
 
     pred_dir = out_dir / "predictions" / method_up
     pred_dir.mkdir(parents=True, exist_ok=True)
@@ -130,9 +134,10 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("path", type=Path, help="a CAPEv2 report .json or a folder of reports")
     run_p.add_argument(
         "--method",
-        choices=("A", "C", "a", "c"),
+        choices=("A", "B", "C", "a", "b", "c"),
         default="C",
-        help="classification method: C (Claude Haiku + verifier, default) or A (Baseline A)",
+        help="classification method: C (LLM + verifier, default), A (Baseline A) "
+             "or B (Baseline B: fixed rules + MISP warning lists)",
     )
     run_p.add_argument("--model", default=None, help=f"LLM model name (default: {DEFAULT_MODEL})")
     run_p.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)

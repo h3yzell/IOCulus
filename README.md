@@ -12,7 +12,7 @@ automatically malicious. IOCulus compares three methods:
 | Method | What it does |
 |---|---|
 | **A** - deterministic extraction | Every valid candidate is treated as malicious |
-| **B** - rule-based filtering | A, minus candidates removed by fixed rules and MISP warning lists |
+| **B** - rule-based filtering | A, minus candidates removed by fixed rules and MISP warning lists (removed = benign, the rest malicious) |
 | **C** - LLM classification | An LLM labels each candidate malicious / benign / uncertain using behavioural context, with evidence checked against the original report |
 
 Malicious, verified results are exported as **STIX 2.1** bundles.
@@ -21,9 +21,9 @@ Malicious, verified results are exported as **STIX 2.1** bundles.
 CAPE report -> parser -> candidates -> baseline A / B or LLM (C) -> evidence verifier -> STIX 2.1
 ```
 
-> **Status (FYP1, Week 7 milestone complete):** parser, Baseline A, context builder,
-> LLM classifier (Method C, DeepSeek `deepseek-chat`), evidence verifier, STIX 2.1 export
-> and the end-to-end `python -m ioculus run` CLI are working. Baseline B is next in Week 8.
+> **Status (FYP1, Week 8):** parser, Baseline A, Baseline B (fixed rules + MISP warning
+> lists), context builder, LLM classifier (Method C, DeepSeek `deepseek-chat`), evidence
+> verifier, STIX 2.1 export and the end-to-end `python -m ioculus run` CLI are working.
 
 ---
 
@@ -35,7 +35,9 @@ ioculus/
 │   ├── models.py         # shared data models (Candidate, ExtractionResult, Evidence, Prediction)
 │   ├── parser.py         # deterministic IoC extraction from CAPEv2 JSON
 │   ├── jsonpath.py       # resolves paths like network.dns[0].answers[2].data
-│   ├── baselines.py      # Baseline A (and later B)
+│   ├── baselines.py      # Baseline A and Baseline B (fixed rules B1-B5 + MISP warning lists)
+│   ├── warninglists.py   # loads MISP warning lists and matches IoC values against them
+│   ├── misp_warninglists/ # pinned MISP warning-list snapshot used by Baseline B
 │   ├── context.py        # bounded behavioural context slice + prompt-injection guards
 │   ├── classifier.py     # Method C: DeepSeek / Claude LLM classifier + run metadata logger
 │   ├── verifier.py       # deterministic evidence verifier (path, snippet, candidate checks)
@@ -43,8 +45,9 @@ ioculus/
 │   └── cli.py            # unified `python -m ioculus run` end-to-end command
 ├── scripts/
 │   ├── select_reports.py # picks a reproducible sample of reports from the dataset zip
+│   ├── update_warninglists.py # installs a pinned snapshot of MISP warning lists
 │   └── explore.py        # prints the structure of a report
-├── tests/                # pytest test suite (45 unit & integration tests)
+├── tests/                # pytest test suite (95 unit & integration tests)
 ├── notes/devlog.md       # development log
 ├── data/                 # NOT in Git (see "Getting the data")
 └── requirements.txt
@@ -127,12 +130,49 @@ python -m ioculus run data\raw\dev
 
 # Baseline A end-to-end
 python -m ioculus run data\raw\dev --method A
+
+# Baseline B end-to-end (needs the MISP warning lists, see below)
+python -m ioculus run data\raw\dev --method B
 ```
 Outputs:
 - Candidates: `data/processed/candidates/<report>.candidates.json`
 - Audit JSON (every candidate with label, rationale, evidence, verification status): `data/processed/predictions/<method>/<report>.json`
 - STIX 2.1 bundle (verified malicious indicators only): `data/processed/stix/<method>/<report>.stix.json`
 - Run metadata log (model, prompt version, settings, elapsed seconds): `data/processed/runs/run_log.jsonl`
+
+**MISP warning lists (for Baseline B)**
+
+A pinned snapshot of the lists is committed in `ioculus/misp_warninglists/` (`manifest.json`
+records the MISP commit and every list's version), so after cloning Baseline B runs directly.
+Only re-run the installer to update or change the lists, and commit the result so everyone
+uses the same snapshot:
+```powershell
+python scripts/update_warninglists.py
+```
+It downloads the selected lists from [MISP/misp-warninglists](https://github.com/MISP/misp-warninglists)
+at one commit. The list selection and the reasons for it are at the top of the script. Nothing
+is installed if a list name does not exist (`--allow-missing` installs the rest). Baseline B
+refuses to run without the lists.
+
+If GitHub answers `403` or `429 Too Many Requests` (common on shared networks), pass the commit
+yourself, which skips the rate-limited API call:
+```powershell
+git ls-remote https://github.com/MISP/misp-warninglists.git refs/heads/main   # copy the 40-character SHA
+python scripts/update_warninglists.py --ref <sha>
+```
+`ModuleNotFoundError: No module named 'requests'` means the virtual environment is not active
+(`.venv\Scripts\Activate.ps1`).
+
+Baseline B labels a candidate **benign** when the first matching rule removes it, otherwise
+**malicious** (it never says *uncertain*). The audit reason names the rule:
+
+| Rule | Removes / keeps |
+|---|---|
+| B1 | keeps the analysed sample's own SHA-256 (never filtered) |
+| B2 | removes values on an installed MISP warning list |
+| B3 | removes domains under a fixed benign hostname (Windows endpoints, CRL/OCSP hosts) |
+| B4 | removes IPs and CNAMEs seen only as DNS answers of removed domains |
+| B5 | removes URLs whose host is removed |
 
 **Look at a report's structure or bounded LLM context**
 ```powershell
@@ -147,16 +187,18 @@ python -m ioculus.parser data\raw\dev --save                       # all dev rep
 ```
 Output: `data/processed/candidates/<report>.candidates.json`
 
-**2. Run Baseline A or Method C (LLM Classifier + Verifier)**
+**2. Run Baseline A, Baseline B or Method C (LLM Classifier + Verifier)**
 ```powershell
 python -m ioculus.baselines a data\processed\candidates
+python -m ioculus.baselines b data\processed\candidates
 python -m ioculus.classifier data\raw\dev --save
 ```
-Output: `data/processed/predictions/A/<report>.json` or `data/processed/predictions/C/<report>.json`
+Output: `data/processed/predictions/<A|B|C>/<report>.json`
 
 **3. Export to STIX 2.1**
 ```powershell
 python -m ioculus.stix_export A
+python -m ioculus.stix_export B
 python -m ioculus.stix_export C
 ```
 Output: `data/processed/stix/<method>/<report>.stix.json`
