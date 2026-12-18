@@ -70,6 +70,12 @@ _OPENAI_COMPAT_PROVIDERS: dict[str, dict[str, str]] = {
         "env_url": "GROQ_API_URL",
         "default_url": GROQ_API_URL,
     },
+    "colab": {
+        "label": "Colab",
+        "env_key": "COLAB_API_KEY",
+        "env_url": "COLAB_API_URL",
+        "default_url": "",
+    },
 }
 
 _PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
@@ -79,6 +85,7 @@ _PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "openrouter": ("OPENROUTER_API_KEY",),
     "groq": ("GROQ_API_KEY",),
+    "colab": ("COLAB_API_URL",),
 }
 
 PRED_DIR = Path("data") / "processed" / "predictions" / "C"
@@ -166,8 +173,12 @@ def detect_provider(model: str) -> str:
         return "openrouter"
     if low.startswith("groq:") or low.startswith("groq/"):
         return "groq"
+    if low.startswith("colab:") or low.startswith("colab/"):
+        return "colab"
     if "/" in low:
         return "openrouter"
+    if low.startswith("qwen"):
+        return "colab"
     if low.startswith("claude"):
         return "anthropic"
     if low.startswith("gemini"):
@@ -225,15 +236,24 @@ def call_openai_compatible(
 
     load_dotenv()
     cfg = _OPENAI_COMPAT_PROVIDERS[provider]
+    api_url = os.environ.get(cfg["env_url"], "").strip() or cfg["default_url"]
+    if not api_url:
+        raise RuntimeError(
+            f"{cfg['env_url']} is not set. Configure {cfg['env_url']} in your .env file "
+            f"for {cfg['label']}."
+        )
+
     env_key = cfg["env_key"]
     api_key = os.environ.get(env_key, "").strip()
     if not api_key:
-        raise RuntimeError(
-            f"{env_key} is not set. Add {env_key}=... to your .env file "
-            "or run with --mock for offline testing."
-        )
+        if provider == "colab":
+            api_key = "colab-local"
+        else:
+            raise RuntimeError(
+                f"{env_key} is not set. Add {env_key}=... to your .env file "
+                "or run with --mock for offline testing."
+            )
 
-    api_url = os.environ.get(cfg["env_url"], "").strip() or cfg["default_url"]
     api_model = _strip_provider_prefix(model, provider)
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -254,7 +274,8 @@ def call_openai_compatible(
         payload["temperature"] = temperature
         payload["max_tokens"] = DEFAULT_MAX_TOKENS
 
-    resp = requests.post(api_url, headers=headers, json=payload, timeout=45)
+    req_timeout = 120 if provider == "colab" else 45
+    resp = requests.post(api_url, headers=headers, json=payload, timeout=req_timeout)
     if resp.status_code != 200:
         raise RuntimeError(f"{cfg['label']} API HTTP {resp.status_code}: {resp.text[:300]}")
 

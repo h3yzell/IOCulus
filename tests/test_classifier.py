@@ -295,3 +295,55 @@ def test_call_llm_openrouter_prefix_and_reasoning_model(monkeypatch):
     assert "max_completion_tokens" in calls[1]["payload"]
     assert "temperature" not in calls[1]["payload"]
 
+
+def test_call_llm_colab_qwen_routing(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("COLAB_API_URL", raising=False)
+    monkeypatch.delenv("COLAB_API_KEY", raising=False)
+
+    assert detect_provider("qwen4-35b-a3b") == "colab"
+    assert detect_provider("colab:qwen4-35b-a3b") == "colab"
+    assert detect_provider("qwen/qwen3-32b") == "openrouter"
+    assert check_provider_key("qwen4-35b-a3b") == ("colab", "COLAB_API_URL", False)
+
+    try:
+        call_llm("SYS", "USER", model="qwen4-35b-a3b")
+        assert False, "Expected RuntimeError when COLAB_API_URL is unset"
+    except RuntimeError as err:
+        assert "COLAB_API_URL" in str(err)
+
+    captured = {}
+
+    class DummyResp:
+        status_code = 200
+        text = "ok"
+
+        def json(self):
+            return {
+                "choices": [
+                    {"message": {"content": '{"label":"benign","rationale":"DNS","evidence":[]}'}}
+                ]
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["payload"] = json
+        captured["timeout"] = timeout
+        return DummyResp()
+
+    monkeypatch.setenv("COLAB_API_URL", "https://demo.trycloudflare.com/v1/chat/completions")
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    assert check_provider_key("qwen4-35b-a3b") == ("colab", "COLAB_API_URL", True)
+    reply = call_llm("SYS", "USER", model="colab:qwen4-35b-a3b", temperature=0.0)
+    assert '"label":"benign"' in reply
+    assert captured["url"] == "https://demo.trycloudflare.com/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer colab-local"
+    assert captured["payload"]["model"] == "qwen4-35b-a3b"
+    assert captured["timeout"] == 120
+
+    monkeypatch.setenv("COLAB_API_KEY", "custom-token")
+    call_llm("SYS", "USER", model="qwen4-35b-a3b", temperature=0.0)
+    assert captured["headers"]["Authorization"] == "Bearer custom-token"
+
