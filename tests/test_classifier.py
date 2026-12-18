@@ -303,7 +303,14 @@ def test_call_llm_colab_qwen_routing(monkeypatch, tmp_path):
 
     assert detect_provider("qwen4-35b-a3b") == "colab"
     assert detect_provider("colab:qwen4-35b-a3b") == "colab"
+    assert detect_provider("qwen/qwen3-32b") == "openrouter"
     assert check_provider_key("qwen4-35b-a3b") == ("colab", "COLAB_API_URL", False)
+
+    try:
+        call_llm("SYS", "USER", model="qwen4-35b-a3b")
+        assert False, "Expected RuntimeError when COLAB_API_URL is unset"
+    except RuntimeError as err:
+        assert "COLAB_API_URL" in str(err)
 
     captured = {}
 
@@ -322,6 +329,7 @@ def test_call_llm_colab_qwen_routing(monkeypatch, tmp_path):
         captured["url"] = url
         captured["headers"] = headers
         captured["payload"] = json
+        captured["timeout"] = timeout
         return DummyResp()
 
     monkeypatch.setenv("COLAB_API_URL", "https://demo.trycloudflare.com/v1/chat/completions")
@@ -333,4 +341,9 @@ def test_call_llm_colab_qwen_routing(monkeypatch, tmp_path):
     assert captured["url"] == "https://demo.trycloudflare.com/v1/chat/completions"
     assert captured["headers"]["Authorization"] == "Bearer colab-local"
     assert captured["payload"]["model"] == "qwen4-35b-a3b"
+    assert captured["timeout"] == 120
+
+    monkeypatch.setenv("COLAB_API_KEY", "custom-token")
+    call_llm("SYS", "USER", model="qwen4-35b-a3b", temperature=0.0)
+    assert captured["headers"]["Authorization"] == "Bearer custom-token"
 

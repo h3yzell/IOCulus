@@ -239,8 +239,8 @@ def call_openai_compatible(
     api_url = os.environ.get(cfg["env_url"], "").strip() or cfg["default_url"]
     if not api_url:
         raise RuntimeError(
-            f"{cfg['env_url']} is not set. Start the Colab server notebook and add "
-            f"{cfg['env_url']}=https://.../v1/chat/completions to your .env file."
+            f"{cfg['env_url']} is not set. Configure {cfg['env_url']} in your .env file "
+            f"for {cfg['label']}."
         )
 
     env_key = cfg["env_key"]
@@ -274,7 +274,8 @@ def call_openai_compatible(
         payload["temperature"] = temperature
         payload["max_tokens"] = DEFAULT_MAX_TOKENS
 
-    resp = requests.post(api_url, headers=headers, json=payload, timeout=45)
+    req_timeout = 120 if provider == "colab" else 45
+    resp = requests.post(api_url, headers=headers, json=payload, timeout=req_timeout)
     if resp.status_code != 200:
         raise RuntimeError(f"{cfg['label']} API HTTP {resp.status_code}: {resp.text[:300]}")
 
