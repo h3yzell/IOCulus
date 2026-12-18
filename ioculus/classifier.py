@@ -2,7 +2,7 @@
 
 For each candidate extracted by the deterministic parser, this module:
 1. Builds a bounded behavioural context slice (`ioculus.context.build_context`).
-2. Sends the candidate + context to the LLM (`deepseek-chat` by default) with
+2. Sends the candidate + context to the LLM (`deepseek-flash` by default) with
    temperature=0.0 and native JSON mode (`response_format={"type": "json_object"}`).
 3. Parses the structured JSON response (`label`, `rationale`, `evidence`).
 4. Verifies every cited path and snippet against the original report
@@ -471,8 +471,9 @@ def call_claude_haiku(
     in_tok = usage.get("input_tokens")
     out_tok = usage.get("output_tokens")
     cached_tok = usage.get("cache_read_input_tokens")
+    total_in_tok = (int(in_tok) + int(cached_tok or 0)) if in_tok is not None else None
     _set_last_usage(
-        input_tokens=int(in_tok) if in_tok is not None else None,
+        input_tokens=total_in_tok,
         output_tokens=int(out_tok) if out_tok is not None else None,
         cached_input_tokens=int(cached_tok) if cached_tok is not None else None,
         latency_seconds=latency,

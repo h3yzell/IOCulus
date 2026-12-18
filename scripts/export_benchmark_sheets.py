@@ -353,7 +353,7 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
         "Monthly 24/7 ($/mo)",
         "Notes",
     ])
-    ws_cost.append(["Google Colab T4 (15GB)", 0.11, 79.20, "CPU offload required (ngl=20); ~30-50s/cand. Good for dev/batch, too slow for live SOC SLA."])
+    ws_cost.append(["Google Colab T4 (15GB)", 0.11, 79.20, "CPU offload required (ngl=20); ~102s/cand measured. Good for dev/batch, too slow for live SOC SLA."])
     ws_cost.append(["Google Colab L4 (24GB)", 0.17, 122.40, "Fits Q3/IQ3_XXS in VRAM; ~3-5x faster than T4."])
     ws_cost.append(["Dedicated Cloud A100/L40S", 0.75, 540.00, "Full VRAM speed; breaks even vs deepseek-flash only above ~165k reports/month."])
     ws_cost.freeze_panes = "C2"

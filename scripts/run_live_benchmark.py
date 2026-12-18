@@ -17,9 +17,6 @@ from rich.console import Console
 from ioculus.cli import run_report
 from scripts.compare_models import (
     _summarise_model,
-    _unique_model_slugs,
-    _write_comparison_csv,
-    _write_summary_csv,
     print_summary_table,
     run_comparison,
 )
