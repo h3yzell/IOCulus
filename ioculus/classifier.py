@@ -36,6 +36,7 @@ PROMPT_VERSION = "v1"
 DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 512
+DEFAULT_REASONING_MAX_TOKENS = 2048
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -232,7 +233,7 @@ def call_openai_compatible(
             "or run with --mock for offline testing."
         )
 
-    api_url = os.environ.get(cfg["env_url"], cfg["default_url"]).strip()
+    api_url = os.environ.get(cfg["env_url"], "").strip() or cfg["default_url"]
     api_model = _strip_provider_prefix(model, provider)
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -248,7 +249,7 @@ def call_openai_compatible(
     }
     is_reasoning = api_model.lower().startswith(("o1", "o3", "o4", "deepseek-reasoner"))
     if is_reasoning:
-        payload["max_completion_tokens"] = DEFAULT_MAX_TOKENS
+        payload["max_completion_tokens"] = DEFAULT_REASONING_MAX_TOKENS
     else:
         payload["temperature"] = temperature
         payload["max_tokens"] = DEFAULT_MAX_TOKENS
@@ -298,12 +299,17 @@ def call_gemini(
         "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
+    max_out = (
+        DEFAULT_REASONING_MAX_TOKENS
+        if model.strip().lower().startswith("gemini-2.5")
+        else DEFAULT_MAX_TOKENS
+    )
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
             "temperature": temperature,
-            "maxOutputTokens": DEFAULT_MAX_TOKENS,
+            "maxOutputTokens": max_out,
             "responseMimeType": "application/json",
         },
     }

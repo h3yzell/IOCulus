@@ -75,6 +75,18 @@ def _model_slug(model: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", model.strip()).strip("_") or "model"
 
 
+def _unique_model_slugs(models: list[str]) -> dict[str, str]:
+    """Map each model name to a collision-free filesystem slug."""
+    used: dict[str, int] = {}
+    slugs: dict[str, str] = {}
+    for m in models:
+        base = _model_slug(m)
+        count = used.get(base, 0) + 1
+        used[base] = count
+        slugs[m] = base if count == 1 else f"{base}_{count}"
+    return slugs
+
+
 def _collect_report_files(path: Path) -> list[Path]:
     """Resolve a single `.json` report or a directory of `.json` reports."""
     if path.is_dir():
@@ -163,11 +175,11 @@ def _summarise_model(
 def _write_comparison_csv(
     csv_path: Path,
     models: list[str],
+    slugs: dict[str, str],
     all_keys: list[tuple[str, str, str]],
     preds_by_model: dict[str, dict[tuple[str, str, str], Prediction]],
 ) -> None:
     """Write a per-candidate side-by-side comparison matrix to CSV."""
-    slugs = {m: _model_slug(m) for m in models}
     fieldnames = ["report_file", "type", "value", "agree_all"]
     for m in models:
         s = slugs[m]
@@ -223,13 +235,14 @@ def run_comparison(
     run_dir = out_dir / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    slugs = _unique_model_slugs(models)
     preds_by_model: dict[str, dict[tuple[str, str, str], Prediction]] = {}
     elapsed_by_model: dict[str, float] = {}
     ordered_keys: list[tuple[str, str, str]] = []
     seen_keys: set[tuple[str, str, str]] = set()
 
     for model in models:
-        model_out = run_dir / _model_slug(model)
+        model_out = run_dir / slugs[model]
         model_preds: dict[tuple[str, str, str], Prediction] = {}
         t0 = time.perf_counter()
         for rf in report_files:
@@ -277,7 +290,7 @@ def run_comparison(
         encoding="utf-8",
     )
     _write_summary_csv(run_dir / "summary.csv", summaries)
-    _write_comparison_csv(run_dir / "comparison.csv", models, ordered_keys, preds_by_model)
+    _write_comparison_csv(run_dir / "comparison.csv", models, slugs, ordered_keys, preds_by_model)
 
     return run_dir, summaries
 
@@ -363,14 +376,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-    run_dir, summaries = run_comparison(
-        report_files=report_files,
-        models=models,
-        out_dir=args.out_dir,
-        run_name=args.run_name,
-        temperature=args.temperature,
-        mock=args.mock,
-    )
+    try:
+        run_dir, summaries = run_comparison(
+            report_files=report_files,
+            models=models,
+            out_dir=args.out_dir,
+            run_name=args.run_name,
+            temperature=args.temperature,
+            mock=args.mock,
+        )
+    except (ValueError, OSError, RuntimeError) as err:
+        console.print(f"[red]ERROR: {err}[/red]")
+        return 1
     print_summary_table(summaries, console=console)
     console.print(f"Saved comparison outputs to {run_dir}")
     return 0
