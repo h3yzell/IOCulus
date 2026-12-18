@@ -22,9 +22,9 @@ CAPE report -> parser -> candidates -> baseline A / B or LLM (C) -> evidence ver
 ```
 
 > **Status (FYP1, Week 8):** parser, Baseline A, Baseline B (fixed rules + MISP warning
-> lists), context builder, LLM classifier (Method C, DeepSeek `deepseek-chat`), evidence
-> verifier, STIX 2.1 export, the end-to-end `python -m ioculus run` CLI and a Streamlit web UI
-> (`streamlit run app.py`) are working.
+> lists), context builder, multi-provider LLM classifier (Method C, DeepSeek `deepseek-chat`
+> default), evidence verifier, STIX 2.1 export, the end-to-end `python -m ioculus run` CLI,
+> and a Streamlit web UI (`streamlit run app.py`) are working.
 
 ---
 
@@ -40,20 +40,26 @@ ioculus/
 │   ├── warninglists.py   # loads MISP warning lists and matches IoC values against them
 │   ├── misp_warninglists/ # pinned MISP warning-list snapshot used by Baseline B
 │   ├── context.py        # bounded behavioural context slice + prompt-injection guards
-│   ├── classifier.py     # Method C: DeepSeek / Claude LLM classifier + run metadata logger
+│   ├── classifier.py     # Method C: multi-provider LLM classifier (DeepSeek default) + run metadata logger
 │   ├── verifier.py       # deterministic evidence verifier (path, snippet, candidate checks)
 │   ├── stix_export.py    # STIX 2.1 bundle export
 │   ├── cli.py            # unified `python -m ioculus run` end-to-end command
 │   └── ui_helpers.py     # non-UI logic behind the web UI (inputs, rows, filters, counts)
 ├── app.py                # Streamlit web UI (`streamlit run app.py`)
+├── .env.example          # template for provider API keys and model overrides
 ├── .streamlit/config.toml # web UI theme, upload limit and security settings
 ├── static/fonts/         # self-hosted Fira Sans / Fira Code for the web UI (SIL OFL 1.1)
+├── notebooks/
+│   └── qwen4_colab_server.ipynb # Colab server notebook for self-hosted Qwen
 ├── scripts/
+│   ├── compare_models.py # multi-model comparison runner for Method C
 │   ├── select_reports.py # picks a reproducible sample of reports from the dataset zip
 │   ├── update_warninglists.py # installs a pinned snapshot of MISP warning lists
 │   └── explore.py        # prints the structure of a report
-├── tests/                # pytest test suite (121 unit & integration tests)
-├── notes/devlog.md       # development log
+├── tests/                # pytest unit and integration tests
+├── notes/
+│   ├── comparative_analysis.md # comparison against related systems
+│   └── devlog.md         # development log
 ├── data/                 # NOT in Git (see "Getting the data")
 └── requirements.txt
 ```

@@ -165,10 +165,10 @@
   Anthropic `claude-3-5-haiku-latest` also supported) at `temperature = 0.0`. Chosen for
   very low cost (~$0.05 for all 20 dev reports with prompt-prefix caching), lower minimum
   top-up, and native API-level JSON mode (`response_format = {"type": "json_object"}`).
-- **No extra SDK bloat:** Call the DeepSeek OpenAI-compatible `/chat/completions` REST API
-  directly via `requests` (already pinned in `requirements.txt`) so both team members'
-  virtual environments stay identical without extra transitive dependencies.
-- **Verifiable context tagging:** Every item in the prompt context is formatted as
+- Calls the DeepSeek OpenAI-compatible `/chat/completions` REST API
+  directly via `requests` (already pinned in `requirements.txt`), keeping both team members'
+  virtual environments identical without extra transitive dependencies.
+- Every item in the prompt context is formatted as
   `- [exact.json.path] snippet` and pre-checked with `jsonpath.resolve`, so the LLM never
   has to guess CAPEv2 field names or array indices.
 
@@ -191,9 +191,8 @@
 - **All-citations-must-pass rule:** If an LLM cites two real paths and one fabricated
   path, verification still fails and downgrades to `uncertain`. Allowing partial passes
   could let hallucinated rationales leak into STIX 2.1 exports.
-- **Double lock with STIX export:** Failed checks both set `verified = False` and
-  downgrade `label` to `"uncertain"`, ensuring `stix_export.exportable()` never exports
-  an unverified indicator.
+- Failed checks both set `verified = False` and downgrade `label` to `"uncertain"`, so
+  `stix_export.exportable()` never exports an unverified indicator.
 
 ---
 
@@ -205,8 +204,8 @@
   - System prompt `v1` with explicit `<untrusted_report_data>` security boundary,
     three-way label definitions (`malicious`, `benign`, `uncertain`), and strict verbatim
     `[path]` + `snippet` citation rules.
-  - Resilient JSON parser handling raw JSON or markdown-fenced responses, with fail-safe
-    fallback to `uncertain` (`verified = False`) on malformed output or API errors.
+  - JSON parser that handles raw JSON or markdown-fenced responses, falling back to
+    `uncertain` (`verified = False`) on malformed output or API errors.
   - Deterministic offline `--mock` mode (`mock_llm_caller`) for unit tests and zero-cost
     pipeline dry-runs.
   - Per-run metadata and processing-time logging to `data/processed/runs/run_log.jsonl`
