@@ -6,8 +6,11 @@ import requests
 from ioculus.classifier import (
     PROMPT_VERSION,
     call_deepseek,
+    call_llm,
+    check_provider_key,
     classify_candidate,
     classify_report,
+    detect_provider,
     parse_llm_response,
 )
 from ioculus.context import build_context
@@ -197,4 +200,98 @@ def test_call_deepseek_sends_json_mode_payload(monkeypatch):
     assert captured["headers"]["Authorization"] == "Bearer sk-test-deepseek-key"
     assert captured["payload"]["model"] == "deepseek-chat"
     assert captured["payload"]["response_format"] == {"type": "json_object"}
+
+
+def test_detect_provider_and_check_provider_key(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
+
+    assert detect_provider("deepseek-chat") == "deepseek"
+    assert detect_provider("gpt-4o-mini") == "openai"
+    assert detect_provider("claude-3-5-haiku-latest") == "anthropic"
+    assert detect_provider("gemini-2.5-flash") == "gemini"
+    assert detect_provider("openrouter:meta-llama/llama-3.3-70b-instruct") == "openrouter"
+    assert detect_provider("groq/llama-3.3-70b-versatile") == "groq"
+
+    assert check_provider_key("gpt-4o-mini") == ("openai", "OPENAI_API_KEY", True)
+    assert check_provider_key("gemini-2.5-flash") == ("gemini", "GEMINI_API_KEY", False)
+
+
+def test_call_llm_routes_openai_and_gemini(monkeypatch):
+    calls = []
+
+    class DummyResp:
+        status_code = 200
+        text = "ok"
+
+        def __init__(self, body):
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append({"url": url, "headers": headers, "payload": json})
+        if "generativelanguage.googleapis.com" in url:
+            return DummyResp({
+                "candidates": [
+                    {"content": {"parts": [{"text": '{"label":"benign","rationale":"CDN","evidence":[]}'}]}}
+                ]
+            })
+        return DummyResp({
+            "choices": [
+                {"message": {"content": '{"label":"malicious","rationale":"C2","evidence":[]}'}}
+            ]
+        })
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("GEMINI_API_KEY", "gm-key")
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    openai_reply = call_llm("SYS", "USER", model="gpt-4o-mini", temperature=0.0)
+    gemini_reply = call_llm("SYS", "USER", model="gemini-2.5-flash", temperature=0.0)
+
+    assert '"label":"malicious"' in openai_reply
+    assert '"label":"benign"' in gemini_reply
+    assert calls[0]["url"].endswith("/v1/chat/completions")
+    assert calls[0]["headers"]["Authorization"] == "Bearer sk-openai"
+    assert "gemini-2.5-flash:generateContent" in calls[1]["url"]
+    assert calls[1]["headers"]["x-goog-api-key"] == "gm-key"
+    assert calls[1]["payload"]["generationConfig"]["responseMimeType"] == "application/json"
+
+
+def test_call_llm_openrouter_prefix_and_reasoning_model(monkeypatch):
+    calls = []
+
+    class DummyResp:
+        status_code = 200
+        text = "ok"
+
+        def json(self):
+            return {
+                "choices": [
+                    {"message": {"content": '{"label":"malicious","rationale":"C2","evidence":[]}'}}
+                ]
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append({"url": url, "headers": headers, "payload": json})
+        return DummyResp()
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("OPENAI_API_URL", "")
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    call_llm("SYS", "USER", model="openrouter:meta-llama/llama-3.3-70b-instruct", temperature=0.0)
+    call_llm("SYS", "USER", model="o3-mini", temperature=0.0)
+
+    assert calls[0]["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert calls[0]["payload"]["model"] == "meta-llama/llama-3.3-70b-instruct"
+    assert calls[1]["url"] == "https://api.openai.com/v1/chat/completions"
+    assert "max_completion_tokens" in calls[1]["payload"]
+    assert "temperature" not in calls[1]["payload"]
 
