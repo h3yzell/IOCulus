@@ -2,6 +2,7 @@
 
 **IOCulus: LLM-Driven Indicator of Compromise Extraction from Sandbox Reports**
 Final Year Project, Bachelor of Computer Science, IIUM - Nabil Alif bin Azmi & Mukhriz bin Faizal Ibrahim
+**FYP Progress Report (Google Docs):** https://docs.google.com/document/d/1Xn_cmVz5KVzm7IO1JU2mEkdgqPaUbQyWmRfXz4aoE-M/edit?tab=t.0
 
 IOCulus is a Python command-line prototype that reads CAPEv2 malware sandbox reports (JSON),
 extracts candidate Indicators of Compromise (IP addresses, domains, URLs, file hashes) and
@@ -271,6 +272,7 @@ telemetry is off; fonts are served locally, so the page makes no third-party req
 
 ## References
 
+- FYP Progress Report (Google Docs): https://docs.google.com/document/d/1Xn_cmVz5KVzm7IO1JU2mEkdgqPaUbQyWmRfXz4aoE-M/edit?tab=t.0
 - CAPE Sandbox documentation: https://capev2.readthedocs.io/
 - Avast-CTU Public CAPEv2 Dataset: https://github.com/avast/avast-ctu-cape-dataset
 - STIX 2.1 specification: https://docs.oasis-open.org/cti/stix/v2.1/os/stix-v2.1-os.html
