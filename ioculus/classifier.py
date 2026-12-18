@@ -37,8 +37,48 @@ DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 512
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
+
+_OPENAI_COMPAT_PROVIDERS: dict[str, dict[str, str]] = {
+    "deepseek": {
+        "label": "DeepSeek",
+        "env_key": "DEEPSEEK_API_KEY",
+        "env_url": "DEEPSEEK_API_URL",
+        "default_url": DEEPSEEK_API_URL,
+    },
+    "openai": {
+        "label": "OpenAI",
+        "env_key": "OPENAI_API_KEY",
+        "env_url": "OPENAI_API_URL",
+        "default_url": OPENAI_API_URL,
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "env_key": "OPENROUTER_API_KEY",
+        "env_url": "OPENROUTER_API_URL",
+        "default_url": OPENROUTER_API_URL,
+    },
+    "groq": {
+        "label": "Groq",
+        "env_key": "GROQ_API_KEY",
+        "env_url": "GROQ_API_URL",
+        "default_url": GROQ_API_URL,
+    },
+}
+
+_PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+}
 
 PRED_DIR = Path("data") / "processed" / "predictions" / "C"
 RUN_LOG_PATH = Path("data") / "processed" / "runs" / "run_log.jsonl"
@@ -118,6 +158,42 @@ def load_dotenv(dotenv_path: Path = Path(".env")) -> None:
             os.environ[k] = v
 
 
+def detect_provider(model: str) -> str:
+    """Infer the API provider name from a model identifier."""
+    low = model.strip().lower()
+    if low.startswith("openrouter:") or low.startswith("openrouter/"):
+        return "openrouter"
+    if low.startswith("groq:") or low.startswith("groq/"):
+        return "groq"
+    if "/" in low:
+        return "openrouter"
+    if low.startswith("claude"):
+        return "anthropic"
+    if low.startswith("gemini"):
+        return "gemini"
+    if low.startswith(("gpt-", "o1", "o3", "o4")):
+        return "openai"
+    return "deepseek"
+
+
+def _strip_provider_prefix(model: str, provider: str) -> str:
+    """Strip explicit routing prefixes such as `openrouter:` or `groq/` before API calls."""
+    cleaned = model.strip()
+    for prefix in (f"{provider}:", f"{provider}/"):
+        if cleaned.lower().startswith(prefix):
+            return cleaned[len(prefix):]
+    return cleaned
+
+
+def check_provider_key(model: str) -> tuple[str, str, bool]:
+    """Return `(provider, primary_env_var, is_configured)` for `model`."""
+    load_dotenv()
+    provider = detect_provider(model)
+    env_vars = _PROVIDER_ENV_KEYS[provider]
+    configured = any(bool(os.environ.get(var, "").strip()) for var in env_vars)
+    return provider, env_vars[0], configured
+
+
 def _resolve_model(model: str | None = None, mock: bool = False) -> str:
     """Determine which model identifier to use based on flags and `.env`."""
     load_dotenv()
@@ -135,6 +211,60 @@ def _resolve_model(model: str | None = None, mock: bool = False) -> str:
     return DEFAULT_MODEL
 
 
+def call_openai_compatible(
+    provider: str,
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    temperature: float = DEFAULT_TEMPERATURE,
+) -> str:
+    """Call an OpenAI-compatible Chat Completions API in JSON mode."""
+    if provider not in _OPENAI_COMPAT_PROVIDERS:
+        raise ValueError(f"Unknown OpenAI-compatible provider: {provider!r}")
+
+    load_dotenv()
+    cfg = _OPENAI_COMPAT_PROVIDERS[provider]
+    env_key = cfg["env_key"]
+    api_key = os.environ.get(env_key, "").strip()
+    if not api_key:
+        raise RuntimeError(
+            f"{env_key} is not set. Add {env_key}=... to your .env file "
+            "or run with --mock for offline testing."
+        )
+
+    api_url = os.environ.get(cfg["env_url"], cfg["default_url"]).strip()
+    api_model = _strip_provider_prefix(model, provider)
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, Any] = {
+        "model": api_model,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    is_reasoning = api_model.lower().startswith(("o1", "o3", "o4", "deepseek-reasoner"))
+    if is_reasoning:
+        payload["max_completion_tokens"] = DEFAULT_MAX_TOKENS
+    else:
+        payload["temperature"] = temperature
+        payload["max_tokens"] = DEFAULT_MAX_TOKENS
+
+    resp = requests.post(api_url, headers=headers, json=payload, timeout=45)
+    if resp.status_code != 200:
+        raise RuntimeError(f"{cfg['label']} API HTTP {resp.status_code}: {resp.text[:300]}")
+
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"{cfg['label']} API returned no choices: {data}")
+    msg = choices[0].get("message") or {}
+    return str(msg.get("content") or "").strip()
+
+
 def call_deepseek(
     system_prompt: str,
     user_prompt: str,
@@ -142,38 +272,52 @@ def call_deepseek(
     temperature: float = DEFAULT_TEMPERATURE,
 ) -> str:
     """Call DeepSeek OpenAI-compatible Chat Completions API in native JSON mode."""
+    return call_openai_compatible("deepseek", system_prompt, user_prompt, model, temperature)
+
+
+def call_gemini(
+    system_prompt: str,
+    user_prompt: str,
+    model: str = "gemini-2.5-flash",
+    temperature: float = DEFAULT_TEMPERATURE,
+) -> str:
+    """Call Google Gemini generateContent REST API with JSON output mode."""
     load_dotenv()
-    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    api_key = (
+        os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GOOGLE_API_KEY", "").strip()
+    )
     if not api_key:
         raise RuntimeError(
-            "DEEPSEEK_API_KEY is not set. Add DEEPSEEK_API_KEY=... to your .env file "
+            "GEMINI_API_KEY is not set. Add GEMINI_API_KEY=... to your .env file "
             "or run with --mock for offline testing."
         )
-    api_url = os.environ.get("DEEPSEEK_API_URL", DEEPSEEK_API_URL).strip()
+
+    api_url = f"{GEMINI_API_BASE}/{model}:generateContent"
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
     payload = {
-        "model": model,
-        "temperature": temperature,
-        "max_tokens": DEFAULT_MAX_TOKENS,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": temperature,
+            "maxOutputTokens": DEFAULT_MAX_TOKENS,
+            "responseMimeType": "application/json",
+        },
     }
     resp = requests.post(api_url, headers=headers, json=payload, timeout=45)
     if resp.status_code != 200:
-        raise RuntimeError(f"DeepSeek API HTTP {resp.status_code}: {resp.text[:300]}")
+        raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
 
     data = resp.json()
-    choices = data.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"DeepSeek API returned no choices: {data}")
-    msg = choices[0].get("message") or {}
-    return str(msg.get("content") or "").strip()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini API returned no candidates: {data}")
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    texts = [p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p]
+    return "\n".join(texts).strip()
 
 
 def call_claude_haiku(
@@ -221,10 +365,13 @@ def call_llm(
     model: str = DEFAULT_MODEL,
     temperature: float = DEFAULT_TEMPERATURE,
 ) -> str:
-    """Route to Anthropic if model starts with 'claude', otherwise DeepSeek."""
-    if model.lower().startswith("claude"):
+    """Route `model` to the appropriate provider API."""
+    provider = detect_provider(model)
+    if provider == "anthropic":
         return call_claude_haiku(system_prompt, user_prompt, model, temperature)
-    return call_deepseek(system_prompt, user_prompt, model, temperature)
+    if provider == "gemini":
+        return call_gemini(system_prompt, user_prompt, model, temperature)
+    return call_openai_compatible(provider, system_prompt, user_prompt, model, temperature)
 
 
 def mock_llm_caller(

@@ -1,0 +1,380 @@
+"""Stage and run multi-model comparison benchmarks for Method C.
+
+Runs the identical candidate set across multiple LLM models, isolates each
+model's audit JSON and STIX 2.1 outputs under `data/processed/comparisons/`,
+and writes aggregate + per-candidate comparison tables (`summary.json`,
+`summary.csv`, `comparison.csv`).
+
+Usage:
+    # Check which provider API keys are currently configured in .env
+    python scripts/compare_models.py --check-keys
+
+    # Dry-run the full comparison pipeline offline with deterministic mock responses
+    python scripts/compare_models.py data/sample_qakbot.json --mock
+
+    # Live comparison across multiple models on dev reports
+    python scripts/compare_models.py data/raw/dev --models deepseek-chat,gpt-4o-mini,claude-3-5-haiku-latest,gemini-2.5-flash
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Ensure repo root is importable when invoked as `python scripts/compare_models.py`
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from rich.console import Console
+from rich.table import Table
+
+from ioculus.classifier import (
+    DEFAULT_TEMPERATURE,
+    LlmCaller,
+    check_provider_key,
+    detect_provider,
+)
+from ioculus.cli import run_report
+from ioculus.models import Prediction
+from ioculus.stix_export import exportable
+
+DEFAULT_MODELS = [
+    "deepseek-chat",
+    "gpt-4o-mini",
+    "claude-3-5-haiku-latest",
+    "gemini-2.5-flash",
+]
+DEFAULT_COMPARE_DIR = Path("data") / "processed" / "comparisons"
+DEFAULT_REPORT_PATH = Path("data") / "sample_qakbot.json"
+
+
+def _parse_models_arg(raw_models: list[str] | None) -> list[str]:
+    """Flatten comma-separated and space-separated model arguments, preserving order."""
+    if not raw_models:
+        return list(DEFAULT_MODELS)
+    seen: set[str] = set()
+    parsed: list[str] = []
+    for item in raw_models:
+        for part in item.split(","):
+            name = part.strip()
+            if name and name not in seen:
+                seen.add(name)
+                parsed.append(name)
+    return parsed or list(DEFAULT_MODELS)
+
+
+def _model_slug(model: str) -> str:
+    """Convert a model ID into a safe filesystem directory name."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", model.strip()).strip("_") or "model"
+
+
+def _collect_report_files(path: Path) -> list[Path]:
+    """Resolve a single `.json` report or a directory of `.json` reports."""
+    if path.is_dir():
+        return sorted(p for p in path.glob("*.json") if p.is_file())
+    if path.is_file():
+        return [path]
+    return []
+
+
+def print_key_status(models: list[str], console: Console | None = None) -> bool:
+    """Print API key readiness for each model and return True if all are configured."""
+    out = console or Console()
+    table = Table(title="Model Provider API Key Readiness")
+    table.add_column("Model")
+    table.add_column("Provider")
+    table.add_column("Env Variable")
+    table.add_column("Status")
+
+    all_ready = True
+    for model in models:
+        provider, env_var, ok = check_provider_key(model)
+        if not ok:
+            all_ready = False
+        status = "[green]READY[/green]" if ok else "[red]MISSING[/red]"
+        table.add_row(model, provider, env_var, status)
+
+    out.print(table)
+    return all_ready
+
+
+def _summarise_model(
+    model: str,
+    preds_by_key: dict[tuple[str, str, str], Prediction],
+    baseline_preds: dict[tuple[str, str, str], Prediction],
+    num_reports: int,
+    elapsed_seconds: float,
+) -> dict[str, Any]:
+    """Compute aggregate metrics for one model across all evaluated candidates."""
+    preds = list(preds_by_key.values())
+    total = len(preds)
+    counts = {"malicious": 0, "benign": 0, "uncertain": 0}
+    verified_true = 0
+    verified_false = 0
+    errors = 0
+    stix_exported = 0
+
+    for p in preds:
+        counts[p.label] = counts.get(p.label, 0) + 1
+        if p.verified is True:
+            verified_true += 1
+        elif p.verified is False:
+            verified_false += 1
+        if any(n.startswith("classifier error:") for n in p.verification_notes):
+            errors += 1
+        if exportable(p):
+            stix_exported += 1
+
+    agreed = sum(
+        1
+        for k, p in preds_by_key.items()
+        if k in baseline_preds and baseline_preds[k].label == p.label
+    )
+    agreement_pct = round((agreed / total) * 100, 1) if total else 0.0
+    verify_rate = round((verified_true / total) * 100, 1) if total else 0.0
+    sec_per_cand = round(elapsed_seconds / total, 3) if total else 0.0
+
+    return {
+        "model": model,
+        "provider": detect_provider(model),
+        "reports": num_reports,
+        "candidates": total,
+        "malicious": counts["malicious"],
+        "benign": counts["benign"],
+        "uncertain": counts["uncertain"],
+        "verified_true": verified_true,
+        "verified_false": verified_false,
+        "verify_rate_pct": verify_rate,
+        "errors": errors,
+        "stix_exported": stix_exported,
+        "agreement_vs_first_pct": agreement_pct,
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "sec_per_candidate": sec_per_cand,
+    }
+
+
+def _write_comparison_csv(
+    csv_path: Path,
+    models: list[str],
+    all_keys: list[tuple[str, str, str]],
+    preds_by_model: dict[str, dict[tuple[str, str, str], Prediction]],
+) -> None:
+    """Write a per-candidate side-by-side comparison matrix to CSV."""
+    slugs = {m: _model_slug(m) for m in models}
+    fieldnames = ["report_file", "type", "value", "agree_all"]
+    for m in models:
+        s = slugs[m]
+        fieldnames.extend([f"{s}__label", f"{s}__verified", f"{s}__evidence_count"])
+
+    with csv_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for key in all_keys:
+            report_file, ioc_type, value = key
+            labels = {
+                preds_by_model[m][key].label
+                for m in models
+                if key in preds_by_model[m]
+            }
+            row: dict[str, Any] = {
+                "report_file": report_file,
+                "type": ioc_type,
+                "value": value,
+                "agree_all": len(labels) == 1,
+            }
+            for m in models:
+                s = slugs[m]
+                pred = preds_by_model[m].get(key)
+                row[f"{s}__label"] = pred.label if pred else ""
+                row[f"{s}__verified"] = pred.verified if pred else ""
+                row[f"{s}__evidence_count"] = len(pred.evidence) if pred else 0
+            writer.writerow(row)
+
+
+def _write_summary_csv(csv_path: Path, summaries: list[dict[str, Any]]) -> None:
+    """Write aggregate per-model metrics to CSV."""
+    if not summaries:
+        return
+    fieldnames = list(summaries[0].keys())
+    with csv_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(summaries)
+
+
+def run_comparison(
+    report_files: list[Path],
+    models: list[str],
+    out_dir: Path = DEFAULT_COMPARE_DIR,
+    run_name: str | None = None,
+    temperature: float = DEFAULT_TEMPERATURE,
+    mock: bool = False,
+    caller: LlmCaller | None = None,
+) -> tuple[Path, list[dict[str, Any]]]:
+    """Run Method C across `models` on `report_files` and save comparison artifacts."""
+    stamp = run_name or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    run_dir = out_dir / stamp
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    preds_by_model: dict[str, dict[tuple[str, str, str], Prediction]] = {}
+    elapsed_by_model: dict[str, float] = {}
+    ordered_keys: list[tuple[str, str, str]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for model in models:
+        model_out = run_dir / _model_slug(model)
+        model_preds: dict[tuple[str, str, str], Prediction] = {}
+        t0 = time.perf_counter()
+        for rf in report_files:
+            _, preds, _, _ = run_report(
+                rf,
+                method="C",
+                out_dir=model_out,
+                model=model,
+                temperature=temperature,
+                mock=mock,
+                caller=caller,
+                quiet=True,
+            )
+            for p in preds:
+                key = (rf.name, p.type, p.value)
+                model_preds[key] = p
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    ordered_keys.append(key)
+        elapsed_by_model[model] = time.perf_counter() - t0
+        preds_by_model[model] = model_preds
+
+    baseline_preds = preds_by_model[models[0]] if models else {}
+    summaries = [
+        _summarise_model(
+            model=m,
+            preds_by_key=preds_by_model[m],
+            baseline_preds=baseline_preds,
+            num_reports=len(report_files),
+            elapsed_seconds=elapsed_by_model[m],
+        )
+        for m in models
+    ]
+
+    summary_payload = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "run_dir": str(run_dir),
+        "mock": mock,
+        "temperature": temperature,
+        "reports": [str(f) for f in report_files],
+        "models": summaries,
+    }
+    (run_dir / "summary.json").write_text(
+        json.dumps(summary_payload, indent=2),
+        encoding="utf-8",
+    )
+    _write_summary_csv(run_dir / "summary.csv", summaries)
+    _write_comparison_csv(run_dir / "comparison.csv", models, ordered_keys, preds_by_model)
+
+    return run_dir, summaries
+
+
+def print_summary_table(summaries: list[dict[str, Any]], console: Console | None = None) -> None:
+    """Display the model comparison summary table."""
+    out = console or Console()
+    table = Table(title="IOCulus Multi-Model Comparison Summary")
+    for col in (
+        "Model",
+        "Provider",
+        "Cands",
+        "Mal",
+        "Ben",
+        "Unc",
+        "Verified",
+        "Errors",
+        "STIX",
+        "Agree",
+        "Time (s)",
+    ):
+        table.add_column(col)
+
+    for s in summaries:
+        table.add_row(
+            s["model"],
+            s["provider"],
+            str(s["candidates"]),
+            str(s["malicious"]),
+            str(s["benign"]),
+            str(s["uncertain"]),
+            f"{s['verified_true']}/{s['candidates']} ({s['verify_rate_pct']}%)",
+            str(s["errors"]),
+            str(s["stix_exported"]),
+            f"{s['agreement_vs_first_pct']}%",
+            str(s["elapsed_seconds"]),
+        )
+    out.print(table)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Stage and run multi-model comparisons for IOCulus")
+    ap.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        default=DEFAULT_REPORT_PATH,
+        help=f"report .json file or folder of reports (default: {DEFAULT_REPORT_PATH})",
+    )
+    ap.add_argument(
+        "--models",
+        action="append",
+        help="comma-separated or repeated model names (default: deepseek-chat,gpt-4o-mini,claude-3-5-haiku-latest,gemini-2.5-flash)",
+    )
+    ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    ap.add_argument("--mock", action="store_true", help="run offline deterministic mock caller")
+    ap.add_argument(
+        "--check-keys",
+        action="store_true",
+        help="check which provider API keys are configured in .env and exit",
+    )
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_COMPARE_DIR)
+    ap.add_argument("--run-name", default=None, help="optional subfolder name under --out-dir")
+    args = ap.parse_args(argv)
+
+    models = _parse_models_arg(args.models)
+    console = Console()
+
+    if args.check_keys:
+        ready = print_key_status(models, console=console)
+        return 0 if ready else 1
+
+    report_files = _collect_report_files(args.path)
+    if not report_files:
+        console.print(f"[red]No .json report files found at {args.path}[/red]")
+        return 1
+
+    if not args.mock:
+        ready = print_key_status(models, console=console)
+        if not ready:
+            console.print(
+                "[red]Missing API key(s) for live comparison. Add them to .env or run with --mock.[/red]"
+            )
+            return 1
+
+    run_dir, summaries = run_comparison(
+        report_files=report_files,
+        models=models,
+        out_dir=args.out_dir,
+        run_name=args.run_name,
+        temperature=args.temperature,
+        mock=args.mock,
+    )
+    print_summary_table(summaries, console=console)
+    console.print(f"Saved comparison outputs to {run_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
