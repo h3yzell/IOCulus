@@ -23,7 +23,8 @@ CAPE report -> parser -> candidates -> baseline A / B or LLM (C) -> evidence ver
 
 > **Status (FYP1, Week 8):** parser, Baseline A, Baseline B (fixed rules + MISP warning
 > lists), context builder, LLM classifier (Method C, DeepSeek `deepseek-chat`), evidence
-> verifier, STIX 2.1 export and the end-to-end `python -m ioculus run` CLI are working.
+> verifier, STIX 2.1 export, the end-to-end `python -m ioculus run` CLI and a Streamlit web UI
+> (`streamlit run app.py`) are working.
 
 ---
 
@@ -42,12 +43,16 @@ ioculus/
 │   ├── classifier.py     # Method C: DeepSeek / Claude LLM classifier + run metadata logger
 │   ├── verifier.py       # deterministic evidence verifier (path, snippet, candidate checks)
 │   ├── stix_export.py    # STIX 2.1 bundle export
-│   └── cli.py            # unified `python -m ioculus run` end-to-end command
+│   ├── cli.py            # unified `python -m ioculus run` end-to-end command
+│   └── ui_helpers.py     # non-UI logic behind the web UI (inputs, rows, filters, counts)
+├── app.py                # Streamlit web UI (`streamlit run app.py`)
+├── .streamlit/config.toml # web UI theme, upload limit and security settings
+├── static/fonts/         # self-hosted Fira Sans / Fira Code for the web UI (SIL OFL 1.1)
 ├── scripts/
 │   ├── select_reports.py # picks a reproducible sample of reports from the dataset zip
 │   ├── update_warninglists.py # installs a pinned snapshot of MISP warning lists
 │   └── explore.py        # prints the structure of a report
-├── tests/                # pytest test suite (95 unit & integration tests)
+├── tests/                # pytest test suite (121 unit & integration tests)
 ├── notes/devlog.md       # development log
 ├── data/                 # NOT in Git (see "Getting the data")
 └── requirements.txt
@@ -210,6 +215,42 @@ and load the `.stix.json` file.
 ```powershell
 python -m pytest -v
 ```
+
+---
+
+## Running the web UI
+
+A browser front end for the same pipeline (no extra detection logic). From the project folder
+with the virtual environment active:
+```powershell
+pip install -r requirements.txt     # once, installs Streamlit
+streamlit run app.py
+```
+Streamlit opens http://localhost:8501. On the very first run it may ask for an email address
+in the terminal; press Enter to skip.
+
+1. **Sidebar:** pick Method A, B or C. For C, *Mock LLM (offline)* is on by default (no API
+   call, no key, no report data leaves the machine). Turn it off to use the selected model; the
+   status line shows whether that provider's key (e.g. `DEEPSEEK_API_KEY`) is set in `.env`.
+2. **Report:** choose a report from `data/raw/dev` or upload a CAPEv2 `.json` (max 200 MB).
+   The held-out `data/raw/eval` split is never listed, and a report whose file name or sample
+   SHA-256 is in the eval split of `data/manifest.csv` is refused.
+3. **Run analysis**, then read the summary cards, filter the candidate table by IoC type, label
+   and verification status, and select a row to see its rationale, cited JSON paths and
+   snippets, and why a failed prediction was downgraded.
+4. **Export:** download the STIX 2.1 bundle and the audit JSON.
+5. **Compare A / B / C** tab: runs all three methods on the same report and lists the
+   candidates whose labels disagree (try `qakbot_25d96bf3eb88`, Google IP `172.217.23.227`).
+
+UI runs are written to `data/processed/ui_runs/` (candidates, predictions, STIX, run log), so
+they never overwrite the evaluation outputs in `data/processed/predictions` and
+`data/processed/stix`. Uploads go to a temporary folder outside `data/` and are deleted after
+the run.
+
+Security settings (in `app.py` and `.streamlit/config.toml`): report content is shown as plain
+text only (`st.text`, `st.code`, `st.dataframe`), never as Markdown or HTML; the only raw HTML is
+a fixed CSS block in `inject_styles()`; table CSV export is disabled (CSV-injection risk); usage
+telemetry is off; fonts are served locally, so the page makes no third-party requests.
 
 ---
 

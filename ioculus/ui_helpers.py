@@ -1,0 +1,472 @@
+"""Non-UI helpers for the IOCulus web UI (`streamlit run app.py`).
+
+Everything here is plain Python, so it can be unit tested without Streamlit:
+choosing input reports, protecting the held-out eval split, running the
+pipeline through `ioculus.cli.run_report`, turning predictions into table rows,
+filtering, summary counts, method comparison and user-facing error messages.
+No pipeline logic lives here: extraction, classification, verification and
+STIX export are all done by the existing pipeline functions.
+
+Nothing in this module renders anything. The strings it returns that come from
+a report or a prediction are untrusted and must be shown as plain text.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .classifier import DEFAULT_MODEL
+from .cli import DEFAULT_OUT_DIR, run_report
+from .models import ExtractionResult, Prediction
+from .parser import extract, load_report
+from .warninglists import WarninglistsMissing
+
+DEV_DIR = Path("data") / "raw" / "dev"
+EVAL_DIR = Path("data") / "raw" / "eval"
+MANIFEST_PATH = Path("data") / "manifest.csv"
+# UI runs never write into the evaluation outputs under data/processed/{predictions,stix}.
+UI_OUT_DIR = DEFAULT_OUT_DIR / "ui_runs"
+
+METHODS = ("A", "B", "C")
+METHOD_TITLES = {
+    "A": "A · Deterministic extraction",
+    "B": "B · Rules + MISP warning lists",
+    "C": "C · LLM + evidence verifier",
+}
+METHOD_DESCRIPTIONS = {
+    "A": "Every valid candidate is treated as malicious.",
+    "B": "Fixed rules B1-B5 and MISP warning lists remove known-benign values.",
+    "C": "An LLM labels each candidate from behavioural context; every citation is checked.",
+}
+# Models offered in the sidebar (the same set scripts/compare_models.py compares).
+MODEL_CHOICES = (DEFAULT_MODEL, "gpt-4o-mini", "claude-3-5-haiku-latest", "gemini-2.5-flash")
+
+LABELS = ("malicious", "benign", "uncertain")
+VERIFICATION_STATES = ("verified", "failed", "n/a")
+IOC_TYPE_ORDER = ("ip", "domain", "url", "sha256", "sha1", "md5")
+RATIONALE_PREVIEW_CHARS = 90
+
+
+@dataclass(frozen=True)
+class Badge:
+    """How one status is shown everywhere: a glyph and text (never colour alone)."""
+    glyph: str
+    text: str
+    color: str  # a Streamlit palette colour name, themed in .streamlit/config.toml
+
+    @property
+    def display(self) -> str:
+        return f"{self.glyph} {self.text}"
+
+
+LABEL_BADGES = {
+    "malicious": Badge("▲", "Malicious", "red"),
+    "benign": Badge("●", "Benign", "green"),
+    "uncertain": Badge("◆", "Uncertain", "yellow"),
+}
+VERIFICATION_BADGES = {
+    "verified": Badge("✓", "Verified", "blue"),
+    "failed": Badge("✕", "Failed", "red"),
+    "n/a": Badge("–", "N/A", "gray"),
+}
+DISPLAY_COLORS = {b.display: b.color for b in (*LABEL_BADGES.values(), *VERIFICATION_BADGES.values())}
+
+_DOWNGRADE_RE = re.compile(r"^downgraded from (malicious|benign) to uncertain$")
+_CLASSIFIER_ERROR_PREFIX = "classifier error:"
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SECRET_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,})")
+
+
+# ---------------------------------------------------------------- statuses
+def verification_state(pred: Prediction) -> str:
+    """'verified', 'failed' or 'n/a' (baselines make no evidence claims)."""
+    if pred.verified is None:
+        return "n/a"
+    return "verified" if pred.verified else "failed"
+
+
+def label_badge(label: str) -> Badge:
+    return LABEL_BADGES[label]
+
+
+def verification_badge(pred: Prediction) -> Badge:
+    return VERIFICATION_BADGES[verification_state(pred)]
+
+
+def downgraded_from(pred: Prediction) -> str | None:
+    """The label the verifier took away ('malicious' or 'benign'), if it downgraded `pred`."""
+    for note in pred.verification_notes:
+        m = _DOWNGRADE_RE.match(note.strip())
+        if m:
+            return m.group(1)
+    return None
+
+
+def failure_reasons(pred: Prediction) -> list[str]:
+    """Verification notes explaining a failure, without the 'downgraded from' summary line."""
+    return [n for n in pred.verification_notes if not _DOWNGRADE_RE.match(n.strip())]
+
+
+def is_classifier_error(pred: Prediction) -> bool:
+    return any(n.startswith(_CLASSIFIER_ERROR_PREFIX) for n in pred.verification_notes)
+
+
+def classifier_errors(preds: Iterable[Prediction]) -> list[str]:
+    """Every 'classifier error: ...' note (an LLM/API failure, not a verification failure)."""
+    return [n for p in preds for n in p.verification_notes if n.startswith(_CLASSIFIER_ERROR_PREFIX)]
+
+
+# ---------------------------------------------------------------- table rows, filters, counts
+def shorten(text: str, limit: int = RATIONALE_PREVIEW_CHARS) -> str:
+    """Collapse whitespace and cut `text` to `limit` characters with an ellipsis."""
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+
+def prediction_rows(preds: Sequence[Prediction], indices: Iterable[int] | None = None) -> list[dict]:
+    """One table row per prediction (all of them, or only `indices`, in that order)."""
+    rows = []
+    for i in (range(len(preds)) if indices is None else indices):
+        p = preds[i]
+        rows.append({
+            "#": i + 1,
+            "Type": p.type,
+            "Value": p.value,
+            "Label": label_badge(p.label).display,
+            "Verified": verification_badge(p).display,
+            "Citations": len(p.evidence),
+            "Rationale": shorten(p.reason),
+        })
+    return rows
+
+
+def present_types(preds: Iterable[Prediction]) -> list[str]:
+    """IoC types that occur in `preds`, in a fixed reading order."""
+    found = {p.type for p in preds}
+    return [t for t in IOC_TYPE_ORDER if t in found] + sorted(found - set(IOC_TYPE_ORDER))
+
+
+def present_states(preds: Iterable[Prediction]) -> list[str]:
+    found = {verification_state(p) for p in preds}
+    return [s for s in VERIFICATION_STATES if s in found]
+
+
+def filter_indices(
+    preds: Sequence[Prediction],
+    types: Iterable[str] | None = None,
+    labels: Iterable[str] | None = None,
+    states: Iterable[str] | None = None,
+) -> list[int]:
+    """Indices of predictions matching every filter. `None` means no filter on that field;
+    an empty selection matches nothing."""
+    t = None if types is None else set(types)
+    lab = None if labels is None else set(labels)
+    s = None if states is None else set(states)
+    return [
+        i for i, p in enumerate(preds)
+        if (t is None or p.type in t)
+        and (lab is None or p.label in lab)
+        and (s is None or verification_state(p) in s)
+    ]
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    total: int
+    by_label: dict[str, int]
+    verified: int
+    failed: int
+    not_applicable: int
+    downgraded: int
+    classifier_errors: int
+    stix_indicators: int
+
+
+def summarize(preds: Sequence[Prediction], stix_indicators: int) -> RunSummary:
+    by_label = {lab: 0 for lab in LABELS}
+    for p in preds:
+        by_label[p.label] = by_label.get(p.label, 0) + 1
+    states = [verification_state(p) for p in preds]
+    return RunSummary(
+        total=len(preds),
+        by_label=by_label,
+        verified=states.count("verified"),
+        failed=states.count("failed"),
+        not_applicable=states.count("n/a"),
+        downgraded=sum(1 for p in preds if downgraded_from(p)),
+        classifier_errors=sum(1 for p in preds if is_classifier_error(p)),
+        stix_indicators=stix_indicators,
+    )
+
+
+def count_stix_indicators(bundle_text: str) -> int:
+    """Number of Indicator objects in a serialised STIX 2.1 bundle."""
+    bundle = json.loads(bundle_text)
+    return sum(1 for o in bundle.get("objects", []) if isinstance(o, dict) and o.get("type") == "indicator")
+
+
+def candidate_sources(extraction: ExtractionResult, pred: Prediction) -> list[str]:
+    """Every JSON path where the parser found the prediction's value."""
+    for c in extraction.candidates:
+        if c.type == pred.type and c.value == pred.value:
+            return list(c.sources)
+    return []
+
+
+def format_elapsed(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.2f} s"
+    minutes, secs = divmod(int(round(seconds)), 60)
+    return f"{minutes} min {secs:02d} s"
+
+
+# ---------------------------------------------------------------- inputs and the held-out split
+def is_inside(path: Path, folder: Path) -> bool:
+    """True if `path` resolves to a location inside `folder` (symlinks followed)."""
+    try:
+        path.resolve().relative_to(folder.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def list_dev_reports(dev_dir: Path = DEV_DIR, eval_dir: Path = EVAL_DIR) -> list[Path]:
+    """The .json reports directly inside the dev folder. Nothing that resolves outside it
+    (or into the eval folder) is ever listed."""
+    if not dev_dir.is_dir():
+        return []
+    return [
+        p for p in sorted(dev_dir.glob("*.json"))
+        if p.is_file() and is_inside(p, dev_dir) and not is_inside(p, eval_dir)
+    ]
+
+
+def resolve_dev_report(name: str, dev_dir: Path = DEV_DIR, eval_dir: Path = EVAL_DIR) -> Path:
+    """Map a file name chosen in the UI back to a listed dev report, or refuse it."""
+    for p in list_dev_reports(dev_dir, eval_dir):
+        if p.name == name:
+            return p
+    raise ValueError(f"{name!r} is not a report in {dev_dir}")
+
+
+@dataclass(frozen=True)
+class EvalIndex:
+    """File names and sample hashes of the held-out eval split, read from the manifest
+    (so no eval report has to be opened to recognise one)."""
+    names: frozenset[str] = field(default_factory=frozenset)
+    hashes: frozenset[str] = field(default_factory=frozenset)
+
+
+def load_eval_index(manifest_path: Path = MANIFEST_PATH) -> EvalIndex:
+    if not manifest_path.is_file():
+        return EvalIndex()
+    names, hashes = set(), set()
+    with manifest_path.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if (row.get("split") or "").strip().lower() != "eval":
+                continue
+            if row.get("file"):
+                names.add(Path(row["file"].replace("\\", "/")).name.lower())
+            if row.get("sha256"):
+                hashes.add(row["sha256"].strip().lower())
+    return EvalIndex(frozenset(names), frozenset(hashes))
+
+
+class HeldOutReport(ValueError):
+    """The report belongs to the held-out evaluation split and must not be used."""
+
+
+def held_out_reason(report_name: str, sample_sha256: str | None, index: EvalIndex) -> str | None:
+    if report_name.lower() in index.names:
+        return f"{report_name} is listed in the eval split of {MANIFEST_PATH.as_posix()}"
+    if sample_sha256 and sample_sha256.lower() in index.hashes:
+        return "its sample SHA-256 is listed in the eval split of the manifest"
+    return None
+
+
+def safe_report_name(upload_name: str | None) -> str:
+    """A file name safe to write into a temp folder: no folders, no odd characters, '.json'."""
+    stem = Path((upload_name or "").replace("\\", "/")).name
+    if stem.lower().endswith(".json"):
+        stem = stem[:-5]
+    stem = _SAFE_NAME_RE.sub("_", stem).strip("._-")[:80]
+    return f"{stem or 'uploaded_report'}.json"
+
+
+@contextmanager
+def staged_upload(data: bytes, upload_name: str | None) -> Iterator[Path]:
+    """Write uploaded bytes to a fresh temp folder (never into data/) and delete it afterwards."""
+    tmp = Path(tempfile.mkdtemp(prefix="ioculus_upload_"))
+    try:
+        path = tmp / safe_report_name(upload_name)
+        path.write_bytes(data)
+        yield path
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- running the pipeline
+@dataclass
+class RunOutcome:
+    method: str
+    report_name: str
+    extraction: ExtractionResult
+    predictions: list[Prediction]
+    audit_path: Path
+    stix_path: Path
+    audit_bytes: bytes
+    stix_bytes: bytes
+    stix_indicators: int
+    elapsed_seconds: float
+    mock: bool
+    model: str | None
+
+    @property
+    def sample_sha256(self) -> str | None:
+        return self.extraction.sample_sha256
+
+    @property
+    def summary(self) -> RunSummary:
+        return summarize(self.predictions, self.stix_indicators)
+
+
+def ensure_ui_out_dir(out_dir: Path) -> Path:
+    """Refuse an output folder that would overwrite the evaluation outputs."""
+    protected = DEFAULT_OUT_DIR.resolve()
+    target = out_dir.resolve()
+    if target == protected or target in protected.parents:
+        raise ValueError(f"UI output folder {out_dir} would overwrite evaluation outputs in {DEFAULT_OUT_DIR}")
+    return out_dir
+
+
+def run_method(
+    report_path: Path,
+    method: str,
+    model: str | None = None,
+    mock: bool = False,
+    out_dir: Path = UI_OUT_DIR,
+    eval_index: EvalIndex | None = None,
+    report_name: str | None = None,
+) -> RunOutcome:
+    """Run the existing pipeline (`ioculus.cli.run_report`) on one report for the UI.
+
+    Before running, the report is loaded with the pipeline's own guard
+    (`load_report`: 200 MB limit, JSON object) and refused if it is in the
+    held-out eval split. `model` is ignored for A/B and in mock mode, where the
+    pipeline's own default ("mock-deepseek") is used, as with `--mock` on the CLI.
+    """
+    method = method.upper()
+    if method not in METHODS:
+        raise ValueError(f"Unsupported method {method!r} (expected A, B or C)")
+    ensure_ui_out_dir(out_dir)
+    name = report_name or report_path.name
+    index = eval_index or EvalIndex()
+
+    t0 = time.perf_counter()
+    # A held-out file name is refused before the file is even opened; a renamed
+    # held-out report is caught by its sample hash once the guarded load succeeds.
+    reason = held_out_reason(name, None, index)
+    if not reason:
+        report = load_report(report_path)
+        reason = held_out_reason(name, extract(report, name).sample_sha256, index)
+        del report
+    if reason:
+        raise HeldOutReport(f"Refused: {reason}. The eval split is held out until the final evaluation.")
+
+    use_model = model if (method == "C" and not mock) else None
+    extraction, preds, audit_path, stix_path = run_report(
+        report_path, method=method, out_dir=out_dir, model=use_model, mock=(method == "C" and mock),
+        quiet=True,
+    )
+    elapsed = time.perf_counter() - t0
+    stix_bytes = stix_path.read_bytes()
+    return RunOutcome(
+        method=method,
+        report_name=name,
+        extraction=extraction,
+        predictions=preds,
+        audit_path=audit_path,
+        stix_path=stix_path,
+        audit_bytes=audit_path.read_bytes(),
+        stix_bytes=stix_bytes,
+        stix_indicators=count_stix_indicators(stix_bytes.decode("utf-8")),
+        elapsed_seconds=elapsed,
+        mock=(method == "C" and mock),
+        model=next((p.model for p in preds if p.model), None),
+    )
+
+
+# ---------------------------------------------------------------- comparing A, B and C
+def comparison_rows(results: Mapping[str, Sequence[Prediction]]) -> list[dict]:
+    """One row per candidate with each method's label; `agree` is False when they differ.
+
+    All methods label the same parser candidate list, so rows follow the first
+    method's order; a candidate missing from a method shows None for it.
+    """
+    methods = [m for m in METHODS if m in results]
+    by_method = {m: {(p.type, p.value): p for p in results[m]} for m in methods}
+    order = dict.fromkeys((p.type, p.value) for m in methods for p in results[m])
+    rows = []
+    for key in order:
+        labels = {m: (by_method[m][key].label if key in by_method[m] else None) for m in methods}
+        rows.append({"type": key[0], "value": key[1], "labels": labels,
+                     "agree": len(set(labels.values())) == 1})
+    return rows
+
+
+def disagreement_count(rows: Iterable[dict], a: str | None = None, b: str | None = None) -> int:
+    """Rows where all methods disagree in some way, or (given a and b) where those two differ."""
+    if a is None or b is None:
+        return sum(1 for r in rows if not r["agree"])
+    return sum(1 for r in rows if r["labels"].get(a) != r["labels"].get(b))
+
+
+# ---------------------------------------------------------------- errors
+def redact_secrets(text: str, environ: Mapping[str, str] | None = None) -> str:
+    """Remove API keys from text before it is shown (defence in depth for error messages)."""
+    env = os.environ if environ is None else environ
+    out = text
+    for k, v in env.items():
+        v = (v or "").strip()
+        if k.upper().endswith(("_API_KEY", "_TOKEN")) and len(v) >= 8:
+            out = out.replace(v, "[redacted]")
+    return _SECRET_RE.sub("[redacted]", out)
+
+
+def describe_error(err: BaseException) -> tuple[str, str]:
+    """(headline, detail) for a failed run.
+
+    The headline is fixed text written here, safe to show as Markdown. The detail
+    is the exception message, which may quote report content, so it must be
+    shown as plain text only.
+    """
+    detail = redact_secrets(f"{type(err).__name__}: {err}")
+    if isinstance(err, HeldOutReport):
+        headline = "This report belongs to the held-out evaluation set, so it was not analysed."
+    elif isinstance(err, UnicodeDecodeError):
+        headline = "The file is not UTF-8 text, so it cannot be a CAPEv2 JSON report."
+    elif isinstance(err, json.JSONDecodeError):
+        headline = "The file is not valid JSON. Upload a CAPEv2 report in JSON format."
+    elif isinstance(err, WarninglistsMissing):
+        headline = ("Baseline B needs the MISP warning lists, which are not installed. "
+                    "Run `python scripts/update_warninglists.py`.")
+    elif isinstance(err, ValueError) and "MB (limit" in str(err):
+        headline = "The report is larger than the 200 MB input limit and was refused."
+    elif isinstance(err, ValueError) and "is not a JSON object" in str(err):
+        headline = "The JSON file is not a CAPEv2 report (its top level is not an object)."
+    elif isinstance(err, OSError):
+        headline = "The report file could not be read or the outputs could not be written."
+    elif isinstance(err, (ValueError, RuntimeError)):
+        headline = "The pipeline stopped with an error."
+    else:
+        headline = "Unexpected error while running the pipeline."
+    return headline, detail

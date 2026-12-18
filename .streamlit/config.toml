@@ -1,0 +1,111 @@
+# IOCulus web UI configuration (`streamlit run app.py`).
+#
+# Theme: dark "security operations" palette. Status colours (red / green /
+# yellow / blue) are reused by st.badge, :color[...] text and the results table,
+# so every view shows the same colour for the same label:
+#   red    = malicious, and failed evidence verification
+#   green  = benign
+#   yellow = uncertain
+#   blue   = evidence verified (also the primary accent)
+#   gray   = verification not applicable (Baselines A and B)
+# Every text colour below meets WCAG AA (4.5:1) on the background.
+
+[server]
+# Same limit as the pipeline's input guard (ioculus.parser.MAX_REPORT_MB = 200).
+maxUploadSize = 200
+maxMessageSize = 200
+enableXsrfProtection = true
+# Serves ./static (only the self-hosted fonts) so the UI makes no third-party requests.
+enableStaticServing = true
+
+[browser]
+# No usage telemetry leaves the analyst's machine.
+gatherUsageStats = false
+
+[client]
+# Uncaught exceptions show a generic message in the browser; details stay in the
+# server console. Expected errors are caught and explained by app.py itself.
+showErrorDetails = "none"
+toolbarMode = "minimal"
+# No CSV download / clipboard copy from tables: malware-controlled strings could
+# become spreadsheet formulas (CSV injection). Exports are the STIX and audit JSON.
+disableDataExport = true
+
+[theme]
+base = "dark"
+primaryColor = "#2563EB"
+backgroundColor = "#0B1120"
+secondaryBackgroundColor = "#131C2E"
+textColor = "#E2E8F0"
+borderColor = "#2A3650"
+dataframeBorderColor = "#2A3650"
+dataframeHeaderBackgroundColor = "#131C2E"
+showWidgetBorder = true
+linkColor = "#60A5FA"
+linkUnderline = false
+codeBackgroundColor = "#0F1729"
+codeTextColor = "#E2E8F0"
+baseRadius = "0.5rem"
+buttonRadius = "0.5rem"
+paddingTop = "1.5rem"
+
+redColor = "#F87171"
+redTextColor = "#FCA5A5"
+redBackgroundColor = "#3A1620"
+greenColor = "#4ADE80"
+greenTextColor = "#86EFAC"
+greenBackgroundColor = "#0F2E1F"
+yellowColor = "#FBBF24"
+yellowTextColor = "#FCD34D"
+yellowBackgroundColor = "#352A0C"
+blueColor = "#60A5FA"
+blueTextColor = "#93C5FD"
+blueBackgroundColor = "#14264A"
+grayColor = "#94A3B8"
+grayTextColor = "#CBD5E1"
+grayBackgroundColor = "#1E293B"
+
+# Fira Sans for interface text, Fira Code for paths, snippets and hashes
+# (the "Dashboard Data" pairing). Self-hosted from ./static/fonts (SIL OFL 1.1).
+font = "Fira Sans, sans-serif"
+headingFont = "Fira Sans, sans-serif"
+codeFont = "Fira Code, monospace"
+baseFontSize = 15
+headingFontWeights = [700, 600, 600, 600, 600, 600]
+metricValueFontSize = "1.9rem"
+metricValueFontWeight = 600
+
+[[theme.fontFaces]]
+family = "Fira Sans"
+url = "app/static/fonts/FiraSans-latin-400.woff2"
+weight = "400"
+style = "normal"
+
+[[theme.fontFaces]]
+family = "Fira Sans"
+url = "app/static/fonts/FiraSans-latin-500.woff2"
+weight = "500"
+style = "normal"
+
+[[theme.fontFaces]]
+family = "Fira Sans"
+url = "app/static/fonts/FiraSans-latin-600.woff2"
+weight = "600"
+style = "normal"
+
+[[theme.fontFaces]]
+family = "Fira Sans"
+url = "app/static/fonts/FiraSans-latin-700.woff2"
+weight = "700"
+style = "normal"
+
+[[theme.fontFaces]]
+family = "Fira Code"
+url = "app/static/fonts/FiraCode-latin-var.woff2"
+weight = "400 600"
+style = "normal"
+
+[theme.sidebar]
+backgroundColor = "#0E1626"
+secondaryBackgroundColor = "#131C2E"
+borderColor = "#2A3650"

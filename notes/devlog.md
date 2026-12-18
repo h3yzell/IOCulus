@@ -288,9 +288,44 @@
 - Fixed hostnames are written once from general knowledge of Windows and CA traffic and
   are not tuned per report.
 
-**Next**
-- Run `python scripts/update_warninglists.py`, check every default list name exists in
-  the MISP repository, and commit `ioculus/misp_warninglists/`.
-- Run B on the 20 dev reports and compare with A: how many candidates each rule removes,
-  and which benign infrastructure is still missed (e.g. Google `172.217.x.x` IPs, which
-  have no DNS context).
+**Web UI (high-fidelity browser prototype for the FYP1 showcase)**
+
+*Done*
+- Built a Streamlit front end, `app.py` (`streamlit run app.py`), with no pipeline changes:
+  method selector (A / B / C), mock-LLM toggle, model selector with API-key status (variable
+  name only, never the key), dev-report picker or upload, summary cards, filterable results
+  table, evidence view (rationale, cited paths and snippets, verifier notes, why a prediction
+  was downgraded), STIX 2.1 and audit JSON downloads, and a Compare A / B / C tab.
+- Non-UI logic in `ioculus/ui_helpers.py` (input listing, held-out guard, pipeline wrapper,
+  table rows, filters, counts, comparison, error messages); 26 tests in
+  `tests/test_ui_helpers.py` (121 in total, all passing).
+- Theme in `.streamlit/config.toml`: dark navy palette, one colour per status reused by the
+  table, badges and cards (red malicious / failed, green benign, amber uncertain, blue
+  verified, grey not applicable), always paired with a glyph and text. Fira Sans + Fira Code,
+  self-hosted in `static/fonts/`. All text colours meet WCAG AA (4.5:1) on the background.
+- `requirements.txt` converted from UTF-16 to UTF-8 and `streamlit==1.68.0` added.
+- Tested end to end in a browser: mock C, A and B on `qakbot_29f25586761f`, Compare on
+  `qakbot_25d96bf3eb88`, bad JSON, a non-object JSON, a renamed report with an eval-split hash,
+  and a report whose URL holds Markdown/HTML/script payloads.
+
+*Decided*
+- **In-process:** the UI calls `ioculus.cli.run_report` directly instead of starting the CLI
+  as a subprocess, so it gets the typed `Prediction` objects back, shares one code path with the
+  CLI and tests, and needs no shell command built from user input.
+- **Separate outputs:** UI runs write to `data/processed/ui_runs/` (an out-dir that resolves to
+  `data/processed` itself is refused), so a demo click can never overwrite the candidates,
+  predictions, STIX bundles or run log used for evaluation. Uploads go to a temp folder outside
+  `data/` and are deleted after the run.
+- **Untrusted content:** report- and LLM-derived strings are shown only with `st.text`,
+  `st.code` and `st.dataframe`; Markdown-rendering calls only get fixed text. The only raw HTML
+  is a fixed CSS block in `inject_styles()`. Table CSV export is off (CSV injection), error
+  details are shown as plain text with API keys redacted, telemetry is off.
+- **Held-out set:** only `data/raw/dev` is listed; a file whose name or sample SHA-256 is in
+  the eval split of `data/manifest.csv` is refused (the name check runs before the file is
+  opened), so the eval set stays unopened.
+- Mock LLM is on by default, so an accidental click sends no report data to a third party.
+
+*Findings*
+- The parser keeps a URL like `http://evil-c2.com/gate.php?q=**bold**<img src=x ...>` verbatim,
+  which confirms the UI must never render values as Markdown or HTML. In the browser test no
+  element was injected and the payload showed as literal text.
