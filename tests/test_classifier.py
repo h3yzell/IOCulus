@@ -341,9 +341,72 @@ def test_call_llm_colab_qwen_routing(monkeypatch, tmp_path):
     assert captured["url"] == "https://demo.trycloudflare.com/v1/chat/completions"
     assert captured["headers"]["Authorization"] == "Bearer colab-local"
     assert captured["payload"]["model"] == "qwen4-35b-a3b"
-    assert captured["timeout"] == 120
+    assert captured["timeout"] == 180
 
     monkeypatch.setenv("COLAB_API_KEY", "custom-token")
     call_llm("SYS", "USER", model="qwen4-35b-a3b", temperature=0.0)
     assert captured["headers"]["Authorization"] == "Bearer custom-token"
+
+
+def test_classify_candidate_captures_usage_and_handles_gpt5_temperature_fallback(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    calls = []
+
+    class DummyResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(dict(json))
+        if len(calls) == 1:
+            return DummyResp(
+                400,
+                {"error": {"message": "Unsupported value: 'temperature' does not support 0.0"}},
+            )
+        return DummyResp(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"label":"malicious","rationale":"HTTP C2 gate",'
+                                '"evidence":[{"path":"network.http[0].uri","snippet":"http://evil-c2.com/gate.php"}]}'
+                            )
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 420,
+                    "completion_tokens": 55,
+                    "prompt_tokens_details": {"cached_tokens": 120},
+                },
+            },
+        )
+
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    res = extract(SAMPLE_REPORT, "sample.json")
+    cand_map = {(c.type, c.value): c for c in res.candidates}
+    cand = next(c for c in res.candidates if c.value == "evil-c2.com")
+    ctx = build_context(SAMPLE_REPORT, cand, "sample.json")
+
+    pred = classify_candidate(ctx, report=SAMPLE_REPORT, candidate_map=cand_map, model="gpt-5.4-nano")
+    assert pred.label == "malicious"
+    assert pred.verified is True
+    assert pred.input_tokens == 420
+    assert pred.output_tokens == 55
+    assert pred.cached_input_tokens == 120
+    assert pred.latency_seconds is not None
+    assert "max_completion_tokens" in calls[0]
+    assert "temperature" in calls[0]
+    assert "temperature" not in calls[1]
+
 
