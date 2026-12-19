@@ -156,6 +156,23 @@ Outputs:
 
 A pinned snapshot of the lists is committed in `ioculus/misp_warninglists/` (`manifest.json`
 records the MISP commit and every list's version), so after cloning Baseline B runs directly.
+The snapshot (MISP commit `bef9bd8`) holds these lists:
+
+| List | Contents | Type |
+|---|---|---|
+| `akamai` | Known Akamai IP ranges | CIDR |
+| `cloudflare` | Known Cloudflare IP ranges | CIDR |
+| `fastly` | Known Fastly IP ranges | CIDR |
+| `crl-hostname` | CRL and OCSP domains | string |
+| `crl-ip` | CRL and OCSP IP addresses | CIDR |
+| `empty-hashes` | Known hashes of empty files | string |
+| `microsoft-win10-connection-endpoints` | Known Windows 10 connection endpoints | hostname |
+| `public-dns-hostname` | Known public DNS resolvers (hostnames) | hostname |
+| `public-dns-v4` | Known public DNS resolvers (IPv4) | CIDR |
+| `public-dns-v6` | Known public DNS resolvers (IPv6) | CIDR |
+| `sinkholes` | Known sinkholes | CIDR |
+| `whats-my-ip` | Domains used to look up the external IP | hostname |
+
 Only re-run the installer to update or change the lists, and commit the result so everyone
 uses the same snapshot:
 ```powershell
