@@ -205,25 +205,58 @@ def load_dotenv(dotenv_path: Path = Path(".env")) -> None:
             os.environ[k] = v
 
 
+_EXPLICIT_PROVIDER_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("openrouter:", "openrouter/"), "openrouter"),
+    (("groq:", "groq/"), "groq"),
+    (("colab:", "colab/"), "colab"),
+)
+_MODEL_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("qwen",), "colab"),
+    (("claude",), "anthropic"),
+    (("gemini",), "gemini"),
+    (("gpt-", "o1", "o3", "o4"), "openai"),
+)
+
+
+def _opt_int(value: Any) -> int | None:
+    return int(value) if value is not None else None
+
+
+def _resolve_latency(usage: UsageRecord | None, start: float) -> float:
+    elapsed = (
+        usage.latency_seconds
+        if usage and usage.latency_seconds is not None
+        else time.perf_counter() - start
+    )
+    return round(elapsed, 4)
+
+
+def _post_json_with_temp_retry(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: int,
+) -> tuple[requests.Response, float]:
+    """POST JSON payload, retrying once without `temperature` if the API rejects it."""
+    t0 = time.perf_counter()
+    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    if resp.status_code == 400 and "temperature" in payload and "temperature" in resp.text.lower():
+        payload.pop("temperature", None)
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    return resp, round(time.perf_counter() - t0, 4)
+
+
 def detect_provider(model: str) -> str:
     """Infer the API provider name from a model identifier."""
     low = model.strip().lower()
-    if low.startswith("openrouter:") or low.startswith("openrouter/"):
-        return "openrouter"
-    if low.startswith("groq:") or low.startswith("groq/"):
-        return "groq"
-    if low.startswith("colab:") or low.startswith("colab/"):
-        return "colab"
+    for prefixes, provider in _EXPLICIT_PROVIDER_PREFIXES:
+        if low.startswith(prefixes):
+            return provider
     if "/" in low:
         return "openrouter"
-    if low.startswith("qwen"):
-        return "colab"
-    if low.startswith("claude"):
-        return "anthropic"
-    if low.startswith("gemini"):
-        return "gemini"
-    if low.startswith(("gpt-", "o1", "o3", "o4")):
-        return "openai"
+    for prefixes, provider in _MODEL_FAMILY_PREFIXES:
+        if low.startswith(prefixes):
+            return provider
     return "deepseek"
 
 
@@ -321,12 +354,7 @@ def call_openai_compatible(
         payload["max_tokens"] = DEFAULT_MAX_TOKENS
 
     req_timeout = 180 if provider == "colab" else 45
-    t0 = time.perf_counter()
-    resp = requests.post(api_url, headers=headers, json=payload, timeout=req_timeout)
-    if resp.status_code == 400 and "temperature" in payload and "temperature" in resp.text.lower():
-        payload.pop("temperature", None)
-        resp = requests.post(api_url, headers=headers, json=payload, timeout=req_timeout)
-    latency = round(time.perf_counter() - t0, 4)
+    resp, latency = _post_json_with_temp_retry(api_url, headers, payload, req_timeout)
     if resp.status_code != 200:
         raise RuntimeError(f"{cfg['label']} API HTTP {resp.status_code}: {resp.text[:300]}")
 
@@ -339,9 +367,9 @@ def call_openai_compatible(
     if cached_tok is None and isinstance(usage.get("prompt_tokens_details"), dict):
         cached_tok = usage["prompt_tokens_details"].get("cached_tokens")
     _set_last_usage(
-        input_tokens=int(in_tok) if in_tok is not None else None,
-        output_tokens=int(out_tok) if out_tok is not None else None,
-        cached_input_tokens=int(cached_tok) if cached_tok is not None else None,
+        input_tokens=_opt_int(in_tok),
+        output_tokens=_opt_int(out_tok),
+        cached_input_tokens=_opt_int(cached_tok),
         latency_seconds=latency,
     )
 
@@ -411,9 +439,9 @@ def call_gemini(
     out_tok = meta.get("candidatesTokenCount")
     cached_tok = meta.get("cachedContentTokenCount")
     _set_last_usage(
-        input_tokens=int(in_tok) if in_tok is not None else None,
-        output_tokens=int(out_tok) if out_tok is not None else None,
-        cached_input_tokens=int(cached_tok) if cached_tok is not None else None,
+        input_tokens=_opt_int(in_tok),
+        output_tokens=_opt_int(out_tok),
+        cached_input_tokens=_opt_int(cached_tok),
         latency_seconds=latency,
     )
     candidates = data.get("candidates") or []
@@ -458,12 +486,7 @@ def call_claude_haiku(
             {"role": "user", "content": user_prompt},
         ],
     }
-    t0 = time.perf_counter()
-    resp = requests.post(ANTHROPIC_API_URL, headers=headers, json=payload, timeout=45)
-    if resp.status_code == 400 and "temperature" in payload and "temperature" in resp.text.lower():
-        payload.pop("temperature", None)
-        resp = requests.post(ANTHROPIC_API_URL, headers=headers, json=payload, timeout=45)
-    latency = round(time.perf_counter() - t0, 4)
+    resp, latency = _post_json_with_temp_retry(ANTHROPIC_API_URL, headers, payload, timeout=45)
     if resp.status_code != 200:
         raise RuntimeError(f"Anthropic API HTTP {resp.status_code}: {resp.text[:300]}")
 
@@ -475,8 +498,8 @@ def call_claude_haiku(
     total_in_tok = (int(in_tok) + int(cached_tok or 0)) if in_tok is not None else None
     _set_last_usage(
         input_tokens=total_in_tok,
-        output_tokens=int(out_tok) if out_tok is not None else None,
-        cached_input_tokens=int(cached_tok) if cached_tok is not None else None,
+        output_tokens=_opt_int(out_tok),
+        cached_input_tokens=_opt_int(cached_tok),
         latency_seconds=latency,
     )
     content_blocks = data.get("content") or []
@@ -573,10 +596,7 @@ def classify_candidate(
     try:
         raw_reply = active_caller(SYSTEM_PROMPT, user_prompt, chosen_model, temperature)
         usage = get_last_usage()
-        latency = round(
-            usage.latency_seconds if usage and usage.latency_seconds is not None else (time.perf_counter() - t0),
-            4,
-        )
+        latency = _resolve_latency(usage, t0)
         parsed = parse_llm_response(raw_reply)
         pred = Prediction(
             type=ctx.candidate.type,
@@ -594,10 +614,7 @@ def classify_candidate(
         )
     except (ValueError, ValidationError, RuntimeError, requests.RequestException) as err:
         usage = get_last_usage()
-        latency = round(
-            usage.latency_seconds if usage and usage.latency_seconds is not None else (time.perf_counter() - t0),
-            4,
-        )
+        latency = _resolve_latency(usage, t0)
         pred = Prediction(
             type=ctx.candidate.type,
             value=ctx.candidate.value,
