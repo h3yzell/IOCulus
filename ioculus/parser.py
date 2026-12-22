@@ -10,9 +10,10 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlsplit, urlunsplit
 
-from .models import Candidate, ExtractionResult, Skipped
+from .models import Candidate, ExtractionResult, IocType, Skipped
 
 MAX_REPORT_MB = 200          # input-size guard: reports are untrusted data
 HASH_LEN = {"md5": 32, "sha1": 40, "sha256": 64}
@@ -96,7 +97,7 @@ class _Collector:
         if reason:
             self.skipped.append(Skipped(type=t, value=v, source=path, reason=reason))
             return
-        cand = self.found.setdefault((t, v), Candidate(type=t, value=v))
+        cand = self.found.setdefault((t, v), Candidate(type=cast(IocType, t), value=v))
         if path not in cand.sources:
             cand.sources.append(path)
 

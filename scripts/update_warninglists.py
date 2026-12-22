@@ -21,7 +21,7 @@ import json
 import re
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
@@ -127,7 +127,7 @@ def install(found: dict[str, bytes], out_dir: Path, ref: str, commit: str) -> di
         "source": f"https://github.com/{REPO}",
         "ref": ref,
         "commit": commit,
-        "downloaded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "downloaded_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "lists": lists,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",

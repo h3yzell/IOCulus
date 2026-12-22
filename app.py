@@ -379,7 +379,7 @@ def render_summary(outcome: ui.RunOutcome) -> None:
         ("STIX indicators", s.stix_indicators, None,
          "Malicious predictions that did not fail verification, exported to STIX 2.1."),
     ]
-    for col, (label, value, icon, help_text) in zip(st.columns(len(cards)), cards):
+    for col, (label, value, icon, help_text) in zip(st.columns(len(cards)), cards, strict=True):
         col.metric(label, value, icon=icon, help=help_text, border=True)
 
 
@@ -592,7 +592,7 @@ def render_compare_tab(choice: InputChoice | None, settings: Settings) -> None:
         ("B vs C differ", ui.disagreement_count(rows, "B", "C"), None),
         ("STIX A / B / C", stix, "STIX 2.1 indicators each method exports."),
     ]
-    for col, (label, value, help_text) in zip(st.columns(len(cards)), cards):
+    for col, (label, value, help_text) in zip(st.columns(len(cards)), cards, strict=True):
         col.metric(label, value, help=help_text, border=True)
 
     only = st.toggle("Show only disagreements", value=True, key=f"cmp_only_{st.session_state.compare_id}")
@@ -630,7 +630,7 @@ def render_compare_tab(choice: InputChoice | None, settings: Settings) -> None:
     with st.container(border=True):
         st.subheader("Why the methods differ", anchor=False)
         st.code(row["value"], language=None, wrap_lines=True)
-        for col, m in zip(st.columns(3, gap="large"), ui.METHODS):
+        for col, m in zip(st.columns(3, gap="large"), ui.METHODS, strict=True):
             pred = next((p for p in outcomes[m].predictions
                          if (p.type, p.value) == (row["type"], row["value"])), None)
             with col:

@@ -1,11 +1,9 @@
 """Tests for data model extensions and the behavioural context builder."""
 from ioculus.context import (
-    MAX_CONTEXT_CHARS,
     MAX_CONTEXT_ITEMS,
     MAX_SNIPPET_CHARS,
     build_all_contexts,
     build_context,
-    detect_prompt_injection,
     format_context_for_prompt,
     sanitize_snippet,
 )

@@ -1,5 +1,4 @@
 """Parser tests.  Run from the project folder:  python -m pytest -v"""
-import json
 from pathlib import Path
 
 import pytest

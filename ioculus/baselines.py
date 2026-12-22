@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .models import Candidate, ExtractionResult, Prediction
+from .models import Candidate, ExtractionResult, Label, Prediction
 from .warninglists import Warninglist, WarninglistsMissing, first_match, load_warninglists
 
 OUT_ROOT = Path("data") / "processed" / "predictions"
@@ -193,6 +193,7 @@ def baseline_b(
     preds = []
     for c in result.candidates:
         rule = filtered.get((c.type, c.value))
+        label: Label
         if is_sample(c):
             label, reason = "malicious", "Baseline B [B1]: the analysed sample itself, never filtered"
         elif rule:

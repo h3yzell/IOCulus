@@ -146,7 +146,7 @@ def verify_predictions(
     `extraction.candidates` are omitted completely; otherwise they are kept
     in the audit list with `verified=False` and `label="uncertain"`.
     """
-    cand_map = {(c.type, c.value): c for c in extraction.candidates}
+    cand_map: dict[tuple[str, str], Candidate] = {(c.type, c.value): c for c in extraction.candidates}
     verified_list: list[Prediction] = []
     for p in predictions:
         if drop_invented and (p.type, p.value) not in cand_map:

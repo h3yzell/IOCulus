@@ -21,10 +21,11 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import requests
 from pydantic import BaseModel, Field, ValidationError
@@ -537,10 +538,12 @@ def parse_llm_response(raw_text: str) -> _LlmOutput:
 
     try:
         obj = json.loads(cleaned)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as err:
         m = _JSON_OBJ_RE.search(cleaned)
         if not m:
-            raise ValueError(f"LLM output did not contain a JSON object: {raw_text[:160]!r}")
+            raise ValueError(
+                f"LLM output did not contain a JSON object: {raw_text[:160]!r}"
+            ) from err
         obj = json.loads(m.group(0))
 
     return _LlmOutput.model_validate(obj)
@@ -664,7 +667,7 @@ def classify_report(
         for p in predictions:
             label_counts[p.label] = label_counts.get(p.label, 0) + 1
         record = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "report_file": extraction.report_file,
             "sample_sha256": extraction.sample_sha256,
             "method": "C",

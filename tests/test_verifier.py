@@ -1,5 +1,5 @@
 """Unit tests for the deterministic evidence verifier."""
-from ioculus.models import Candidate, Evidence, ExtractionResult, Prediction
+from ioculus.models import Evidence, ExtractionResult, Prediction
 from ioculus.parser import extract
 from ioculus.stix_export import build_bundle
 from ioculus.verifier import verify_prediction, verify_predictions
