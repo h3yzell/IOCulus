@@ -84,13 +84,10 @@ def estimate_model_cost(
 ) -> float:
     """Estimate USD cost for a model run using token pricing or Colab GPU hourly rate."""
     key = model.strip()
-    pricing = MODEL_PRICING_USD_PER_1M.get(key)
-    if pricing is None:
-        low = key.lower()
-        for k, v in MODEL_PRICING_USD_PER_1M.items():
-            if k in low:
-                pricing = v
-                break
+    pricing = MODEL_PRICING_USD_PER_1M.get(key) or next(
+        (v for k, v in MODEL_PRICING_USD_PER_1M.items() if k in key.lower()),
+        None,
+    )
     if not pricing:
         return 0.0
     if pricing.get("gpu_hourly_usd"):
@@ -164,6 +161,27 @@ def print_key_status(models: list[str], console: Console | None = None) -> bool:
 
     out.print(table)
     return all_ready
+
+
+def _ground_truth_metrics(
+    preds_by_key: dict[tuple[str, str, str], Prediction],
+    ground_truth: dict[tuple[str, str, str], str],
+) -> dict[str, float]:
+    """Compute overall accuracy and malicious-class precision/recall/F1."""
+    evaluated = [k for k in preds_by_key if k in ground_truth]
+    correct = sum(1 for k in evaluated if preds_by_key[k].label == ground_truth[k])
+    tp = sum(1 for k in evaluated if preds_by_key[k].label == "malicious" and ground_truth[k] == "malicious")
+    fp = sum(1 for k in evaluated if preds_by_key[k].label == "malicious" and ground_truth[k] != "malicious")
+    fn = sum(1 for k in evaluated if preds_by_key[k].label != "malicious" and ground_truth[k] == "malicious")
+    mal_prec = round((tp / (tp + fp)) * 100, 1) if (tp + fp) else 0.0
+    mal_rec = round((tp / (tp + fn)) * 100, 1) if (tp + fn) else 0.0
+    mal_f1 = round((2 * mal_prec * mal_rec) / (mal_prec + mal_rec), 1) if (mal_prec + mal_rec) else 0.0
+    return {
+        "accuracy_pct": round((correct / len(evaluated)) * 100, 1) if evaluated else 0.0,
+        "malicious_precision_pct": mal_prec,
+        "malicious_recall_pct": mal_rec,
+        "malicious_f1_pct": mal_f1,
+    }
 
 
 def _summarise_model(
@@ -242,19 +260,7 @@ def _summarise_model(
         "cost_per_10k_reports_usd": round(cost_per_report * 10000.0, 2),
     }
     if ground_truth:
-        evaluated = [k for k in preds_by_key if k in ground_truth]
-        correct = sum(1 for k in evaluated if preds_by_key[k].label == ground_truth[k])
-        acc_pct = round((correct / len(evaluated)) * 100, 1) if evaluated else 0.0
-        tp = sum(1 for k in evaluated if preds_by_key[k].label == "malicious" and ground_truth[k] == "malicious")
-        fp = sum(1 for k in evaluated if preds_by_key[k].label == "malicious" and ground_truth[k] != "malicious")
-        fn = sum(1 for k in evaluated if preds_by_key[k].label != "malicious" and ground_truth[k] == "malicious")
-        mal_prec = round((tp / (tp + fp)) * 100, 1) if (tp + fp) else 0.0
-        mal_rec = round((tp / (tp + fn)) * 100, 1) if (tp + fn) else 0.0
-        mal_f1 = round((2 * mal_prec * mal_rec) / (mal_prec + mal_rec), 1) if (mal_prec + mal_rec) else 0.0
-        summary["accuracy_pct"] = acc_pct
-        summary["malicious_precision_pct"] = mal_prec
-        summary["malicious_recall_pct"] = mal_rec
-        summary["malicious_f1_pct"] = mal_f1
+        summary.update(_ground_truth_metrics(preds_by_key, ground_truth))
     return summary
 
 
