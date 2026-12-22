@@ -34,4 +34,4 @@ jobs:
         run: python -m compileall -q ioculus scripts app.py
 
       - name: Test (pytest)
-        run: pytest
+        run: python -m pytest
