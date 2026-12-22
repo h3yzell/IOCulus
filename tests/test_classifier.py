@@ -308,7 +308,7 @@ def test_call_llm_colab_qwen_routing(monkeypatch, tmp_path):
 
     try:
         call_llm("SYS", "USER", model="qwen4-35b-a3b")
-        assert False, "Expected RuntimeError when COLAB_API_URL is unset"
+        raise AssertionError("Expected RuntimeError when COLAB_API_URL is unset")
     except RuntimeError as err:
         assert "COLAB_API_URL" in str(err)
 

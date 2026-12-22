@@ -152,7 +152,7 @@ def prediction_rows(preds: Sequence[Prediction], indices: Iterable[int] | None =
 def present_types(preds: Iterable[Prediction]) -> list[str]:
     """IoC types that occur in `preds`, in a fixed reading order."""
     found = {p.type for p in preds}
-    return [t for t in IOC_TYPE_ORDER if t in found] + sorted(found - set(IOC_TYPE_ORDER))
+    return [str(t) for t in IOC_TYPE_ORDER if t in found] + sorted(found - set(IOC_TYPE_ORDER))
 
 
 def present_states(preds: Iterable[Prediction]) -> list[str]:

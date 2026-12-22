@@ -1,14 +1,13 @@
 """Unit tests for the multi-model comparison staging script."""
 import csv
 import json
-from pathlib import Path
 
 from scripts.compare_models import (
     _parse_models_arg,
     estimate_model_cost,
-    main as compare_main,
     run_comparison,
 )
+from scripts.compare_models import main as compare_main
 from tests.test_classifier import SAMPLE_REPORT
 
 

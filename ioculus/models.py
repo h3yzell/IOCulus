@@ -78,4 +78,3 @@ class Prediction(BaseModel):
     def rationale(self) -> str:
         return self.reason
 
-    

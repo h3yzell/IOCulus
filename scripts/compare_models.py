@@ -23,7 +23,7 @@ import json
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -318,7 +318,7 @@ def run_comparison(
     ground_truth: dict[tuple[str, str, str], str] | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Run Method C across `models` on `report_files` and save comparison artifacts."""
-    stamp = run_name or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    stamp = run_name or datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     run_dir = out_dir / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -366,7 +366,7 @@ def run_comparison(
     ]
 
     summary_payload = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "run_dir": str(run_dir),
         "mock": mock,
         "temperature": temperature,
