@@ -126,3 +126,80 @@ def test_only_the_value_1_disables_login(monkeypatch):
     for value, disabled in {"1": True, "0": False, "": False, "true": False, "yes": False}.items():
         monkeypatch.setenv("IOCULUS_AUTH_DISABLED", value)
         assert auth.is_auth_disabled() is disabled
+
+
+@pytest.fixture
+def session_clock(clock):
+    previous = auth.get_session_store()
+    auth.reset_sessions_for_tests(auth.SessionStore(max_sessions=3, clock=clock))
+    yield clock
+    auth.reset_sessions_for_tests(previous)
+
+
+def test_session_create_resolve_and_revoke(users_file, session_clock):
+    owner = auth.AuthUser("owner", "admin")
+    token, ttl = auth.create_session(owner)
+    assert isinstance(token, str) and len(token) >= 32 and ttl == auth.DEFAULT_SESSION_TTL_SECONDS
+    assert auth.resolve_session(token) == owner
+    assert auth.resolve_session("wrong-token") is None
+    assert auth.resolve_session(None) is None
+    assert auth.resolve_session("x" * (auth.MAX_TOKEN_CHARS + 1)) is None
+
+    auth.revoke_session(token)
+    assert auth.resolve_session(token) is None
+
+
+def test_session_expires_after_ttl(users_file, session_clock, monkeypatch):
+    monkeypatch.setenv("IOCULUS_SESSION_TTL_SECONDS", "120")
+    token, ttl = auth.create_session(auth.AuthUser("owner", "admin"))
+    assert ttl == 120
+    session_clock.now += 119
+    assert auth.resolve_session(token) == auth.AuthUser("owner", "admin")
+    session_clock.now += 1
+    assert auth.resolve_session(token) is None
+
+
+def test_session_store_evicts_oldest_when_full(users_file, session_clock):
+    user = auth.AuthUser("owner", "admin")
+    t1, _ = auth.create_session(user)
+    t2, _ = auth.create_session(user)
+    t3, _ = auth.create_session(user)
+    t4, _ = auth.create_session(user)
+    assert auth.resolve_session(t1) is None
+    assert all(auth.resolve_session(t) == user for t in (t2, t3, t4))
+
+
+def test_session_rechecks_accounts_file_for_removals_and_role_changes(users_file, session_clock):
+    token, _ = auth.create_session(auth.AuthUser("examiner1", "standard"))
+    assert auth.resolve_session(token) == auth.AuthUser("examiner1", "standard")
+
+    promoted = {**USERS, "Examiner1": {**USERS["Examiner1"], "role": "admin"}}
+    users_file.write_text(json.dumps({"users": promoted}), encoding="utf-8")
+    assert auth.resolve_session(token) == auth.AuthUser("examiner1", "admin")
+
+    rotated = {**USERS, "Examiner1": {**USERS["Examiner1"], "password": auth.hash_password("new phrase")}}
+    users_file.write_text(json.dumps({"users": rotated}), encoding="utf-8")
+    assert auth.resolve_session(token) is None
+
+    # Restoring the old hash does not resurrect the revoked session token.
+    users_file.write_text(json.dumps({"users": USERS}), encoding="utf-8")
+    assert auth.resolve_session(token) is None
+
+    token2, _ = auth.create_session(auth.AuthUser("examiner1", "standard"))
+    without_examiner = {"owner": USERS["owner"]}
+    users_file.write_text(json.dumps({"users": without_examiner}), encoding="utf-8")
+    assert auth.resolve_session(token2) is None
+
+    users_file.write_text(json.dumps({"users": USERS}), encoding="utf-8")
+    assert auth.resolve_session(token2) is None
+
+
+def test_session_ttl_env_clamping(monkeypatch):
+    monkeypatch.delenv("IOCULUS_SESSION_TTL_SECONDS", raising=False)
+    assert auth.session_ttl_seconds() == auth.DEFAULT_SESSION_TTL_SECONDS
+    monkeypatch.setenv("IOCULUS_SESSION_TTL_SECONDS", "not-a-number")
+    assert auth.session_ttl_seconds() == auth.DEFAULT_SESSION_TTL_SECONDS
+    monkeypatch.setenv("IOCULUS_SESSION_TTL_SECONDS", "5")
+    assert auth.session_ttl_seconds() == auth.MIN_SESSION_TTL_SECONDS
+    monkeypatch.setenv("IOCULUS_SESSION_TTL_SECONDS", str(auth.MAX_SESSION_TTL_SECONDS + 999))
+    assert auth.session_ttl_seconds() == auth.MAX_SESSION_TTL_SECONDS

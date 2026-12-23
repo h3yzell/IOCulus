@@ -22,6 +22,9 @@ import os
 import re
 import secrets
 import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -35,6 +38,12 @@ Role = Literal["admin", "standard"]
 DEFAULT_USERS_FILE = Path("data") / "auth" / "users.json"
 MAX_USERNAME_CHARS = 64
 MAX_PASSWORD_CHARS = 256
+SESSION_COOKIE_NAME = "ioculus_session"
+DEFAULT_SESSION_TTL_SECONDS = 24 * 60 * 60
+MIN_SESSION_TTL_SECONDS = 60
+MAX_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+MAX_SESSIONS = 256
+MAX_TOKEN_CHARS = 256
 
 # scrypt cost: about 16 MB of memory per hash, so it also fits the Homedroid phone.
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 5
@@ -199,3 +208,122 @@ def authenticate(username: str, password: str, *, client_key: str | None = None)
             return AuthResult(True, user=account.user)
         retry_after = limiter.record_login_failure(client_key, key)
     return AuthResult(False, error=_BAD_CREDENTIALS) if retry_after is None else _locked_out(retry_after)
+
+
+# ---------------------------------------------------------------- sessions
+def session_ttl_seconds() -> int:
+    """Session lifetime from `IOCULUS_SESSION_TTL_SECONDS`, clamped to safe bounds."""
+    raw = os.environ.get("IOCULUS_SESSION_TTL_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_SESSION_TTL_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_SESSION_TTL_SECONDS
+    return max(MIN_SESSION_TTL_SECONDS, min(MAX_SESSION_TTL_SECONDS, value))
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+class SessionStore:
+    """Bounded, in-memory store mapping hashed opaque session tokens to account state."""
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = MAX_SESSIONS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_sessions = max_sessions
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
+
+    def _prune_expired(self, now: float) -> None:
+        expired = [key for key, (_, _, expires_at) in self._sessions.items() if expires_at <= now]
+        for key in expired:
+            self._sessions.pop(key, None)
+
+    def create(self, username: str, credential_fingerprint: str, ttl_seconds: int) -> tuple[str, int]:
+        token = secrets.token_urlsafe(32)
+        ttl = max(MIN_SESSION_TTL_SECONDS, min(MAX_SESSION_TTL_SECONDS, int(ttl_seconds)))
+        now = self._clock()
+        token_hash = _hash_token(token)
+        with self._lock:
+            self._prune_expired(now)
+            self._sessions[token_hash] = (_normalize(username), credential_fingerprint, now + ttl)
+            self._sessions.move_to_end(token_hash)
+            while len(self._sessions) > self._max_sessions:
+                self._sessions.popitem(last=False)
+        return token, ttl
+
+    def lookup(self, token: str | None) -> tuple[str, str] | None:
+        if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_CHARS:
+            return None
+        now = self._clock()
+        token_hash = _hash_token(token)
+        with self._lock:
+            entry = self._sessions.get(token_hash)
+            if entry is None:
+                return None
+            username, credential_fingerprint, expires_at = entry
+            if expires_at <= now:
+                self._sessions.pop(token_hash, None)
+                return None
+            return username, credential_fingerprint
+
+    def revoke(self, token: str | None) -> None:
+        if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_CHARS:
+            return
+        token_hash = _hash_token(token)
+        with self._lock:
+            self._sessions.pop(token_hash, None)
+
+
+_SESSION_STORE = SessionStore()
+
+
+def get_session_store() -> SessionStore:
+    """Return the shared in-memory session store."""
+    return _SESSION_STORE
+
+
+def reset_sessions_for_tests(store: SessionStore | None = None) -> None:
+    """Replace the shared session store (tests only)."""
+    global _SESSION_STORE
+    _SESSION_STORE = store if store is not None else SessionStore()
+
+
+def _credential_fingerprint(account: _Account) -> str:
+    return hashlib.sha256(account.salt + account.digest).hexdigest()
+
+
+def create_session(user: AuthUser) -> tuple[str, int]:
+    """Issue a new opaque session token for `user` and return `(token, ttl_seconds)`."""
+    accounts = _load_accounts()
+    account = accounts.get(_normalize(user.username)) if accounts is not None else None
+    fingerprint = _credential_fingerprint(account) if account is not None else ""
+    return _SESSION_STORE.create(user.username, fingerprint, session_ttl_seconds())
+
+
+def resolve_session(token: str | None) -> AuthUser | None:
+    """Resolve a session cookie token against the active store and accounts file."""
+    accounts = _load_accounts()
+    if accounts is None:
+        return None
+    entry = _SESSION_STORE.lookup(token)
+    if entry is None:
+        return None
+    username, stored_fingerprint = entry
+    account = accounts.get(username)
+    if account is None or not hmac.compare_digest(_credential_fingerprint(account), stored_fingerprint):
+        _SESSION_STORE.revoke(token)
+        return None
+    return account.user
+
+
+def revoke_session(token: str | None) -> None:
+    """Invalidate a session token immediately."""
+    _SESSION_STORE.revoke(token)

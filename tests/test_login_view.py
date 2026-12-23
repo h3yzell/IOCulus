@@ -26,7 +26,10 @@ def users_file(tmp_path, monkeypatch):
     monkeypatch.setattr(ui, "list_dev_reports", lambda *a, **k: [])
     previous = rl.get_limiter()
     rl.reset_limiter_for_tests(rl.RateLimiter(login_max_failures=5, login_window_seconds=900))
+    previous_sessions = auth.get_session_store()
+    auth.reset_sessions_for_tests(auth.SessionStore())
     yield path
+    auth.reset_sessions_for_tests(previous_sessions)
     rl.reset_limiter_for_tests(previous)
 
 
@@ -109,3 +112,65 @@ def test_local_bypass_opens_the_workspace_without_log_out(users_file, monkeypatc
     monkeypatch.setenv("IOCULUS_AUTH_DISABLED", "1")
     at = open_app()
     assert workspace_visible(at) and not any(b.label == "Log out" for b in at.button)
+
+
+def _capture_cookie_ops(monkeypatch):
+    import login_view
+
+    cookie_calls = []
+    real_cookie_sync = login_view._cookie_sync
+    monkeypatch.setattr(
+        login_view,
+        "_cookie_sync",
+        lambda *, data, key=None: cookie_calls.append(data) or real_cookie_sync(data=data, key=key),
+    )
+    return login_view, cookie_calls
+
+
+def test_refresh_restores_session_from_valid_cookie(users_file, monkeypatch):
+    login_view, cookie_calls = _capture_cookie_ops(monkeypatch)
+
+    at = sign_in(open_app(), "examiner1", PASSWORD)
+    token = at.session_state["auth_session_token"]
+    assert any(c.get("action") == "set" and c.get("value") == token for c in cookie_calls)
+
+    # Simulate a full browser tab refresh: empty session state, cookie sent by browser.
+    monkeypatch.setattr(login_view, "_cookie_token", lambda: token)
+    refreshed = open_app()
+    assert workspace_visible(refreshed)
+    assert refreshed.session_state["auth_user"] == auth.AuthUser("examiner1", "standard")
+    assert refreshed.session_state["auth_session_token"] == token
+
+
+def test_active_session_revalidates_on_rerun(users_file, monkeypatch):
+    _, cookie_calls = _capture_cookie_ops(monkeypatch)
+
+    at = sign_in(open_app(), "owner", PASSWORD)
+    token = at.session_state["auth_session_token"]
+    auth.revoke_session(token)
+
+    at.run()
+    assert not at.exception and not workspace_visible(at) and len(at.text_input) == 2
+    assert any(c.get("action") == "clear" and c.get("name") == auth.SESSION_COOKIE_NAME for c in cookie_calls)
+
+
+def test_invalid_cookie_shows_login_and_clears_cookie(users_file, monkeypatch):
+    login_view, cookie_calls = _capture_cookie_ops(monkeypatch)
+    monkeypatch.setattr(login_view, "_cookie_token", lambda: "stale-or-invalid-token")
+
+    at = open_app()
+    assert not workspace_visible(at) and len(at.text_input) == 2
+    assert any(c.get("action") == "clear" and c.get("name") == auth.SESSION_COOKIE_NAME for c in cookie_calls)
+
+
+def test_log_out_revokes_server_session_token(users_file, monkeypatch):
+    _, cookie_calls = _capture_cookie_ops(monkeypatch)
+
+    at = sign_in(open_app(), "owner", PASSWORD)
+    token = at.session_state["auth_session_token"]
+    assert auth.resolve_session(token) == auth.AuthUser("owner", "admin")
+
+    next(b for b in at.button if b.label == "Log out").click().run()
+    assert not at.exception and not workspace_visible(at)
+    assert auth.resolve_session(token) is None
+    assert any(c.get("action") == "clear" and c.get("name") == auth.SESSION_COOKIE_NAME for c in cookie_calls)
