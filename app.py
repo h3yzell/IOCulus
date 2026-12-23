@@ -242,28 +242,33 @@ def render_input(settings: Settings) -> tuple[InputChoice | None, bool]:
     with st.container(border=True):
         st.subheader("Report", anchor=False)
         src_col, pick_col, run_col = st.columns([1.3, 3.2, 1.2], vertical_alignment="bottom")
+        dev_names = [p.name for p in ui.list_dev_reports()]
         source = src_col.segmented_control(
-            "Source", [SOURCE_DEV, SOURCE_UPLOAD], default=SOURCE_DEV, required=True,
+            "Source",
+            [SOURCE_DEV, SOURCE_UPLOAD],
+            default=SOURCE_DEV if dev_names else SOURCE_UPLOAD,
+            required=True,
         )
         choice: InputChoice | None = None
         if source == SOURCE_DEV:
-            names = [p.name for p in ui.list_dev_reports()]
-            if not names:
+            if not dev_names:
                 pick_col.warning("No reports in `data/raw/dev`. See *Getting the data* in the README.")
             else:
                 name = pick_col.selectbox(
                     "Development report (data/raw/dev)",
-                    names,
-                    index=names.index(DEFAULT_DEV_REPORT) if DEFAULT_DEV_REPORT in names else 0,
+                    dev_names,
+                    index=dev_names.index(DEFAULT_DEV_REPORT) if DEFAULT_DEV_REPORT in dev_names else 0,
                     help="Only the development split is listed. The held-out eval split is never shown.",
                 )
                 choice = InputChoice("dev", name, f"dev:{name}")
         else:
+            configured_limit = st.get_option("server.maxUploadSize")
+            upload_limit_mb = min(MAX_REPORT_MB, int(configured_limit)) if configured_limit else MAX_REPORT_MB
             upload = pick_col.file_uploader(
                 "CAPEv2 report (.json)",
                 type=["json"],
-                max_upload_size=MAX_REPORT_MB,
-                help=f"Up to {MAX_REPORT_MB} MB. Written to a temporary folder outside data/ "
+                max_upload_size=upload_limit_mb,
+                help=f"Up to {upload_limit_mb} MB. Written to a temporary folder outside data/ "
                      "and deleted after the run.",
             )
             if upload is not None:
