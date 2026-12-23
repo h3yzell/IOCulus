@@ -78,6 +78,13 @@ VERIFICATION_BADGES = {
     "failed": Badge("✕", "Failed", "red"),
     "n/a": Badge("–", "N/A", "gray"),
 }
+# Overall risk of a Method C run. "none" means no candidates, which is not the same as low risk.
+RISK_BADGES = {
+    "high": Badge("▲", "HIGH", "red"),
+    "medium": Badge("◆", "MEDIUM", "yellow"),
+    "low": Badge("●", "LOW", "green"),
+    "none": Badge("–", "No indicators found", "gray"),
+}
 DISPLAY_COLORS = {b.display: b.color for b in (*LABEL_BADGES.values(), *VERIFICATION_BADGES.values())}
 
 _DOWNGRADE_RE = re.compile(r"^downgraded from (malicious|benign) to uncertain$")
@@ -206,6 +213,83 @@ def summarize(preds: Sequence[Prediction], stix_indicators: int) -> RunSummary:
         classifier_errors=sum(1 for p in preds if is_classifier_error(p)),
         stix_indicators=stix_indicators,
     )
+
+
+# ---------------------------------------------------------------- overall risk level
+@dataclass(frozen=True)
+class RiskAssessment:
+    level: str | None       # a RISK_BADGES key, or None when the method gives no level (A and B)
+    reason: str             # fixed wording and numbers only, never report text
+    counts: dict[str, int]  # verified_malicious, unverified_malicious, uncertain, benign
+
+
+def assess_risk(preds: Sequence[Prediction], method: str) -> RiskAssessment:
+    """Overall risk level of a run, by fixed rules. Pass ALL predictions, never a filtered list.
+
+    Only Method C gets a level, because Baselines A and B do not verify evidence.
+    """
+    malicious = [p for p in preds if p.label == "malicious"]
+    verified = sum(1 for p in malicious if p.verified is True)
+    counts = {
+        "verified_malicious": verified,
+        "unverified_malicious": len(malicious) - verified,
+        "uncertain": sum(1 for p in preds if p.label == "uncertain"),
+        "benign": sum(1 for p in preds if p.label == "benign"),
+    }
+    if method.upper() != "C":
+        return RiskAssessment(
+            None, "Risk level is available with Method C, which checks its evidence.", counts)
+    if not preds:
+        return RiskAssessment("none", "The parser found no candidate indicators in this report.", counts)
+
+    parts = [f"{verified} verified malicious indicator{'' if verified == 1 else 's'}"]
+    if counts["unverified_malicious"]:
+        parts.append(f"{counts['unverified_malicious']} unverified malicious")
+    parts += [f"{counts['uncertain']} uncertain", f"{counts['benign']} benign"]
+    if verified:
+        level = "high"
+    elif counts["unverified_malicious"] or counts["uncertain"]:
+        level = "medium"
+    else:
+        level = "low"
+    return RiskAssessment(level, ", ".join(parts), counts)
+
+
+# ---------------------------------------------------------------- suggested next step
+_UNCERTAIN_STEP = ("Do not block yet. Review the cited evidence and look for related activity "
+                   "before deciding.")
+_BENIGN_STEP = "No action suggested. Review it again if other evidence links it to an attack."
+_HASH_STEP = "Search other machines for this file hash. Isolate any machine where it is found."
+_MALICIOUS_STEPS = {
+    "ip": "Check firewall logs for machines that contacted this address. Consider blocking it after "
+          "confirming it is not shared hosting.",
+    "domain": "Consider blocking this domain, and check DNS logs for other machines that looked it up.",
+    "url": "Consider blocking this URL, and check web proxy logs for anyone who visited it. Do not open it.",
+    "sha256": _HASH_STEP,
+    "sha1": _HASH_STEP,
+    "md5": _HASH_STEP,
+}
+# Fixed advice keyed by (IoC type, label).
+NEXT_STEPS = {
+    (ioc_type, label): step
+    for ioc_type, malicious_step in _MALICIOUS_STEPS.items()
+    for label, step in (("malicious", malicious_step), ("uncertain", _UNCERTAIN_STEP),
+                        ("benign", _BENIGN_STEP))
+}
+UNVERIFIED_METHOD_NOTE = "This method does not verify evidence, so review it manually first."
+
+
+def next_step(ioc_type: str, label: str, verified: bool | None, method: str) -> str:
+    """Fixed advice for one prediction; unknown types get the uncertain advice."""
+    if (ioc_type, label) not in NEXT_STEPS:
+        return _UNCERTAIN_STEP
+    step = NEXT_STEPS[ioc_type, label]
+    if label == "malicious":
+        if method.upper() != "C":
+            return f"{step} {UNVERIFIED_METHOD_NOTE}"
+        if verified is not True:
+            return _UNCERTAIN_STEP
+    return step
 
 
 def count_stix_indicators(bundle_text: str) -> int:

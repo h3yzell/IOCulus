@@ -357,3 +357,27 @@
   (~$40.59 / 1K reports in Colab T4 compute) — viable for air-gapped or high-volume dedicated
   L4/A100 deployments.
 - Updated `DEFAULT_MODEL`, `DEFAULT_MODELS`, `MODEL_CHOICES`, and `README.md`.
+
+---
+
+## Wed 23 Dec 2026
+
+**Done**
+- Added two features from the user survey (N = 31) to the web UI: an overall risk level banner above
+  the summary cards, and a fixed "Suggested next step" under the evidence of the selected IoC.
+- Logic is in `ioculus/ui_helpers.py` (`assess_risk`, `next_step`), display in `app.py`. The
+  pipeline, audit JSON and STIX output are unchanged.
+
+**Decided**
+- **Risk rules (Method C only, checked in this order):**
+  1. No candidates: "No indicators found" (not Low).
+  2. HIGH: at least one malicious prediction with `verified` True.
+  3. MEDIUM: no verified malicious prediction, but at least one uncertain, or malicious without
+     verified evidence.
+  4. LOW: every prediction is benign. The banner adds that this does not prove the file is safe.
+- Methods A and B get no level, because they do not verify evidence.
+- The level uses all predictions, so table filters never change it. Mock runs are marked as simulated.
+- **Why deterministic:** the same predictions always give the same level and advice, each result can
+  be explained from the counts and tested, and there is no extra LLM step for report text to steer.
+  The labels underneath still come from the LLM, so a wrong label can still give a wrong level.
+- `sha1` and `md5` reuse the `sha256` advice. The parser only emits `sha256` today.

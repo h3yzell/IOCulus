@@ -1,13 +1,16 @@
 """Tests for the non-UI helpers behind the Streamlit app (`ioculus/ui_helpers.py`)."""
 import json
+from pathlib import Path
+from typing import get_args
 
 import pytest
+from streamlit.testing.v1 import AppTest
 
 import ioculus.parser as parsermod
 import ioculus.warninglists as wlmod
 from ioculus import ui_helpers as ui
 from ioculus.cli import DEFAULT_OUT_DIR
-from ioculus.models import Candidate, Evidence, ExtractionResult, Prediction
+from ioculus.models import Candidate, Evidence, ExtractionResult, IocType, Label, Prediction
 from ioculus.stix_export import build_bundle
 from ioculus.verifier import verify_prediction
 from ioculus.warninglists import WarninglistsMissing
@@ -145,6 +148,101 @@ def test_count_stix_indicators_matches_exported_bundle():
 def test_format_elapsed():
     assert ui.format_elapsed(0.4219) == "0.42 s"
     assert ui.format_elapsed(63.4) == "1 min 03 s"
+
+
+# ---------------------------------------------------------------- overall risk level
+@pytest.mark.parametrize("preds, level", [
+    ([], "none"),
+    ([_pred(verified=True), _pred(label="uncertain", verified=False), _pred(label="benign", verified=True)], "high"),
+    ([_pred(label="uncertain", verified=True), _pred(label="benign", verified=True)], "medium"),
+    ([_pred(verified=False), _pred(label="benign", verified=True)], "medium"),   # never high unverified
+    ([_pred(verified=None), _pred(label="benign", verified=True)], "medium"),
+    ([_pred(label="benign", verified=True)], "low"),
+])
+def test_risk_level_rules_for_method_c(preds, level):
+    risk = ui.assess_risk(preds, "C")
+    assert risk.level == level
+    assert sum(risk.counts.values()) == len(preds)
+    badge = ui.RISK_BADGES[level]
+    assert badge.glyph and badge.text and badge.color      # never colour alone
+
+
+def test_risk_reason_states_the_counts():
+    preds = [*[_pred(verified=True)] * 3, *[_pred(label="uncertain")] * 2, *[_pred(label="benign")] * 8]
+    assert ui.assess_risk(preds, "C").reason == "3 verified malicious indicators, 2 uncertain, 8 benign"
+    # An unverified malicious prediction is counted separately, not hidden
+    assert ui.assess_risk([_pred(verified=True), _pred(verified=False)], "C").reason == (
+        "1 verified malicious indicator, 1 unverified malicious, 0 uncertain, 0 benign")
+
+
+@pytest.mark.parametrize("method", ["A", "B"])
+def test_baselines_get_no_risk_level(method):
+    for preds in ([], [_pred()], [_pred(label="benign")]):
+        risk = ui.assess_risk(preds, method)
+        assert risk.level is None
+        assert risk.reason == "Risk level is available with Method C, which checks its evidence."
+
+
+# ---------------------------------------------------------------- suggested next step
+def test_every_type_and_label_has_a_next_step():
+    combos = {(t, lab) for t in get_args(IocType) for lab in get_args(Label)}
+    assert set(ui.NEXT_STEPS) == combos and all(ui.NEXT_STEPS.values())
+    for typ, lab in combos:
+        assert ui.next_step(typ, lab, True, "C") == ui.NEXT_STEPS[typ, lab]
+
+
+@pytest.mark.parametrize("label", ["malicious", "uncertain", "benign"])
+@pytest.mark.parametrize("method", ["A", "C"])
+def test_unknown_type_falls_back_to_the_uncertain_step(label, method):
+    assert ui.next_step("mutex", label, True, method) == ui.NEXT_STEPS["ip", "uncertain"]
+
+
+def test_unverified_malicious_next_step_depends_on_the_method():
+    for verified in (False, None):
+        assert ui.next_step("ip", "malicious", verified, "C") == ui.NEXT_STEPS["ip", "uncertain"]
+    for method in ("A", "B"):
+        assert ui.next_step("ip", "malicious", None, method) == (
+            f"{ui.NEXT_STEPS['ip', 'malicious']} {ui.UNVERIFIED_METHOD_NOTE}")
+        assert ui.next_step("ip", "benign", None, method) == ui.NEXT_STEPS["ip", "benign"]
+
+
+# ---------------------------------------------------------------- the page itself (no browser)
+@pytest.fixture
+def run_app(sample_report_file, tmp_path, test_warninglists, monkeypatch):
+    """Render app.py with a finished run on the sample report already in the session."""
+    monkeypatch.setattr(ui, "list_dev_reports", lambda *a, **k: [])
+
+    def _run(method):
+        at = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
+        at.session_state["outcome"] = ui.run_method(sample_report_file, method, mock=True,
+                                                    out_dir=tmp_path / "ui_runs")
+        at.run()
+        assert not at.exception
+        return at
+    return _run
+
+
+def test_filtering_the_table_does_not_change_the_risk_level(run_app):
+    at = run_app("C")
+
+    def banner():
+        return [s.value for s in at.subheader if "Overall risk level" in s.value]
+    assert banner() == ["Overall risk level: :red[▲ HIGH]"]
+    assert any("Simulated result" in w.value for w in at.warning)
+
+    label_filter = next(p for p in at.button_group if p.key == "f_label_0")
+    label_filter.set_value(["benign"]).run()
+    assert not at.exception
+    assert any(c.value.startswith("1 of 6 candidates shown") for c in at.caption)   # filter did apply
+    assert banner() == ["Overall risk level: :red[▲ HIGH]"]
+    assert ui.NEXT_STEPS["domain", "benign"] in [t.value for t in at.text]
+
+
+def test_page_shows_no_risk_level_for_baseline_b(run_app):
+    at = run_app("B")
+    assert not any("Overall risk level" in s.value for s in at.subheader)
+    assert any(i.value.startswith("Risk level is available with Method C") for i in at.info)
+    assert any(t.value.endswith(ui.UNVERIFIED_METHOD_NOTE) for t in at.text)
 
 
 # ---------------------------------------------------------------- inputs and the held-out split
