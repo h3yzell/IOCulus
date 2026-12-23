@@ -236,6 +236,38 @@ def test_concurrency_slot_thread_safe():
 
 
 # ---------------------------------------------------------------- singleton & env config
+def test_llm_quota_consume_thread_safe():
+    limiter = rl.RateLimiter(
+        llm_hourly_limit=5,
+        llm_daily_limit=5,
+        llm_global_daily_limit=5,
+    )
+    barrier = threading.Barrier(10, timeout=5)
+    granted = 0
+    denied = 0
+    counter_lock = threading.Lock()
+
+    def worker() -> None:
+        nonlocal granted, denied
+        barrier.wait()
+        try:
+            limiter.consume_llm_quota("shared", "standard")
+            with counter_lock:
+                granted += 1
+        except rl.QuotaExceededError:
+            with counter_lock:
+                denied += 1
+
+    threads = [threading.Thread(target=worker) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert granted == 5
+    assert denied == 5
+
+
 def test_singleton_and_env_overrides(monkeypatch):
     monkeypatch.setenv("IOCULUS_LOGIN_MAX_FAILURES", "7")
     monkeypatch.setenv("IOCULUS_LLM_HOURLY_LIMIT", "4")

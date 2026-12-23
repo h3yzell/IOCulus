@@ -40,7 +40,7 @@ This runbook covers the infrastructure and edge-security steps for [public_deplo
    - `IOCULUS_LOGIN_WINDOW_SECONDS=900`
    - `IOCULUS_STANDARD_MODELS=deepseek-flash,claude-haiku-5-5,gpt-5.4-mini,qwen4-35b-a3b` (optional override; defaults to all 4 `MODEL_CHOICES`)
 3. Enable Homedroid's built-in **Cloudflare Tunnel** core module (`tunnel`) with the tunnel token from Step 2.
-4. Redeploy and start the `ioculus` deployment on port `6767`. Note that `start.sh` remains ingress-agnostic, so swapping away from Cloudflare Tunnel later (e.g., to Tailscale Funnel) requires zero code changes.
+4. Redeploy and start the `ioculus` deployment on port `6767`. Note that `start.sh` remains ingress-agnostic, so swapping away from Cloudflare Tunnel later (e.g., to Tailscale Funnel) requires zero code changes. Optionally set `HOST=127.0.0.1` if `ioculus` should listen on loopback behind `cloudflared` only (default `0.0.0.0` keeps LAN/Tailscale access working).
 
 ## 4. Cloudflare Free WAF Rate-Limiting Rule
 

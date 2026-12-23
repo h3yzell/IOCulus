@@ -483,7 +483,9 @@ def prune_stale_session_dirs(
     current = time.time() if now is None else now
     removed = 0
     for child in root.iterdir():
-        if not child.is_dir() or not is_inside(child, root):
+        if child.is_symlink() or not child.is_dir():
+            continue
+        if child.resolve() == root.resolve() or not is_inside(child, root):
             continue
         try:
             age = current - child.stat().st_mtime
@@ -502,10 +504,10 @@ def create_session_out_dir(
     max_age_seconds: int = 3600,
 ) -> Path:
     """Create an isolated temp output folder for one UI session and prune stale siblings."""
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     prune_stale_session_dirs(root, max_age_seconds=max_age_seconds)
     session_dir = root / f"sess_{secrets.token_hex(12)}"
-    session_dir.mkdir(parents=True, exist_ok=False)
+    session_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
     return session_dir
 
 
@@ -592,13 +594,15 @@ def run_method(
     report_name: str | None = None,
     role: str | None = None,
     max_mb: int | None = None,
+    skip_validation: bool = False,
 ) -> RunOutcome:
     """Run the existing pipeline (`ioculus.cli.run_report`) on one report for the UI.
 
     Before running, the report is checked against the optional role model
     allowlist, size guard, JSON object guard (`load_report`), and held-out eval
-    split. `model` is ignored for A/B and in mock mode, where the pipeline's own
-    default ("mock-deepseek") is used, as with `--mock` on the CLI.
+    split (unless `skip_validation=True` after a caller already ran
+    `validate_report_input`). `model` is ignored for A/B and in mock mode, where
+    the pipeline's own default ("mock-deepseek") is used, as with `--mock` on the CLI.
     """
     method = method.upper()
     if method not in METHODS:
@@ -612,7 +616,8 @@ def run_method(
     t0 = time.perf_counter()
     # A held-out file name is refused before the file is even opened; a renamed
     # held-out report is caught by its sample hash once the guarded load succeeds.
-    validate_report_input(report_path, eval_index=index, report_name=name, max_mb=max_mb)
+    if not skip_validation:
+        validate_report_input(report_path, eval_index=index, report_name=name, max_mb=max_mb)
 
     use_model = model if (method == "C" and not mock) else None
     extraction, preds, audit_path, stix_path = run_report(
@@ -674,6 +679,12 @@ def redact_secrets(text: str, environ: Mapping[str, str] | None = None) -> str:
     return _SECRET_RE.sub("[redacted]", out)
 
 
+_TEMP_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:)?[^\s'\"]*ioculus_(?:sessions|upload_)[^\s'\"]*",
+    re.IGNORECASE,
+)
+
+
 def describe_error(err: BaseException) -> tuple[str, str]:
     """(headline, detail) for a failed run.
 
@@ -681,7 +692,7 @@ def describe_error(err: BaseException) -> tuple[str, str]:
     is the exception message, which may quote report content, so it must be
     shown as plain text only.
     """
-    detail = redact_secrets(f"{type(err).__name__}: {err}")
+    detail = _TEMP_PATH_RE.sub("[temp-path]", redact_secrets(f"{type(err).__name__}: {err}"))
     if isinstance(err, HeldOutReport):
         headline = "This report belongs to the held-out evaluation set, so it was not analysed."
     elif isinstance(err, UploadTooLargeError):

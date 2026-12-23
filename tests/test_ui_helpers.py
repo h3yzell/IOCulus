@@ -519,6 +519,8 @@ def test_describe_error_handles_rate_limit_and_allowlist_errors():
     assert "Server busy" in ui.describe_error(rl.ServerBusyError("Server busy, try again shortly."))[0]
     assert "quota" in ui.describe_error(rl.QuotaExceededError("limit hit"))[0].lower()
     assert "role" in ui.describe_error(ui.ModelNotAllowedError("blocked"))[0].lower()
+    _, detail = ui.describe_error(OSError(r"Permission denied: 'C:\Temp\ioculus_sessions\sess_abc\x.json'"))
+    assert "ioculus_sessions" not in detail and "[temp-path]" in detail
 
 
 def test_app_sidebar_role_quota_and_hidden_host_paths(sample_report_file, tmp_path, test_warninglists, monkeypatch):
@@ -526,30 +528,41 @@ def test_app_sidebar_role_quota_and_hidden_host_paths(sample_report_file, tmp_pa
 
     monkeypatch.setattr(ui, "list_dev_reports", lambda *a, **k: [])
     monkeypatch.setenv("IOCULUS_STANDARD_MODELS", "deepseek-flash,gpt-5.4-mini")
+    prev_limiter = rl.get_limiter()
     rl.reset_limiter_for_tests(rl.RateLimiter(llm_hourly_limit=5, llm_daily_limit=12, llm_global_daily_limit=30))
-    outcome = ui.run_method(sample_report_file, "C", mock=True, out_dir=tmp_path / "ui_runs")
+    try:
+        outcome = ui.run_method(sample_report_file, "C", mock=True, out_dir=tmp_path / "ui_runs")
 
-    # Standard user sees restricted model options, quota caption, and no raw host paths.
-    at_std = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
-    at_std.session_state["auth_user"] = SimpleNamespace(username="evaluator1", role="standard")
-    at_std.session_state["outcome"] = outcome
-    at_std.run()
-    assert not at_std.exception
-    assert any("Live LLM quota:" in c.value and "5/5" in c.value and "12/12" in c.value for c in at_std.sidebar.caption)
-    model_box = next(s for s in at_std.sidebar.selectbox if s.label == "Model")
-    assert list(model_box.options) == ["deepseek-flash", "gpt-5.4-mini"]
-    assert not any(str(outcome.audit_path) in c.value for c in at_std.code)
-    assert not any(str(outcome.stix_path) in c.value for c in at_std.code)
+        # Standard user sees restricted model options, quota caption, and no raw host paths.
+        at_std = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
+        at_std.session_state["auth_user"] = SimpleNamespace(username="evaluator1", role="standard")
+        at_std.session_state["outcome"] = outcome
+        at_std.run()
+        assert not at_std.exception
+        assert any("Live LLM quota:" in c.value and "5/5" in c.value and "12/12" in c.value for c in at_std.sidebar.caption)
+        model_box = next(s for s in at_std.sidebar.selectbox if s.label == "Model")
+        assert list(model_box.options) == ["deepseek-flash", "gpt-5.4-mini"]
+        assert not any(str(outcome.audit_path) in c.value for c in at_std.code)
+        assert not any(str(outcome.stix_path) in c.value for c in at_std.code)
 
-    # Admin user sees full model list and no quota cap caption.
-    at_adm = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
-    at_adm.session_state["auth_user"] = SimpleNamespace(username="owner", role="admin")
-    at_adm.session_state["outcome"] = outcome
-    at_adm.run()
-    assert not at_adm.exception
-    assert not any("Live LLM quota:" in c.value for c in at_adm.sidebar.caption)
-    adm_model_box = next(s for s in at_adm.sidebar.selectbox if s.label == "Model")
-    assert list(adm_model_box.options) == list(ui.MODEL_CHOICES)
+        # Incomplete auth_user object without `role` fails least-privilege to `standard`.
+        at_inc = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
+        at_inc.session_state["auth_user"] = SimpleNamespace(username="incomplete")
+        at_inc.run()
+        assert not at_inc.exception
+        assert any("Live LLM quota:" in c.value for c in at_inc.sidebar.caption)
+
+        # Admin user sees full model list and no quota cap caption.
+        at_adm = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
+        at_adm.session_state["auth_user"] = SimpleNamespace(username="owner", role="admin")
+        at_adm.session_state["outcome"] = outcome
+        at_adm.run()
+        assert not at_adm.exception
+        assert not any("Live LLM quota:" in c.value for c in at_adm.sidebar.caption)
+        adm_model_box = next(s for s in at_adm.sidebar.selectbox if s.label == "Model")
+        assert list(adm_model_box.options) == list(ui.MODEL_CHOICES)
+    finally:
+        rl.reset_limiter_for_tests(prev_limiter)
 
 
 def test_app_pre_llm_rejections_and_mock_do_not_deduct_quota(sample_report_file, tmp_path, test_warninglists, monkeypatch):
@@ -568,54 +581,81 @@ def test_app_pre_llm_rejections_and_mock_do_not_deduct_quota(sample_report_file,
     monkeypatch.setattr(ui, "SESSION_RUNS_ROOT", tmp_path / "sessions")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-1234567890abcdef")
 
+    prev_limiter = rl.get_limiter()
     limiter = rl.reset_limiter_for_tests(
-        rl.RateLimiter(llm_hourly_limit=5, llm_daily_limit=10, llm_global_daily_limit=20, max_concurrent_runs=1)
+        rl.RateLimiter(llm_hourly_limit=2, llm_daily_limit=2, llm_global_daily_limit=10, max_concurrent_runs=1)
     )
-
-    # 1. Mock run deducts 0 credits.
-    at = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
-    at.session_state["auth_user"] = SimpleNamespace(username="eval1", role="standard")
-    at.run()
-    next(b for b in at.button if b.label == "Run analysis").click().run()
-    assert not at.exception
-    assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
-
-    # 2. Live run on invalid JSON deducts 0 credits.
-    mock_toggle = next(t for t in at.sidebar.toggle if "Mock LLM" in t.label)
-    mock_toggle.set_value(False).run()
-    report_select = next(s for s in at.selectbox if "Development report" in s.label)
-    report_select.set_value("bad.json").run()
-    next(b for b in at.button if b.label == "Run analysis").click().run()
-    assert not at.exception
-    assert any("not valid JSON" in e.value for e in at.error)
-    assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
-
-    # 3. Live run when concurrency slot is full fails fast and deducts 0 credits.
-    report_select = next(s for s in at.selectbox if "Development report" in s.label)
-    report_select.set_value("good.json").run()
-    with limiter.concurrency_slot():
+    try:
+        # 1. Mock run deducts 0 credits.
+        at = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
+        at.session_state["auth_user"] = SimpleNamespace(username="eval1", role="standard")
+        at.run()
         next(b for b in at.button if b.label == "Run analysis").click().run()
-    assert not at.exception
-    assert any("Server busy" in e.value for e in at.error)
-    assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
+        assert not at.exception
+        assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
 
-    # 4. Held-out report rejection deducts 0 credits.
-    monkeypatch.setattr(ui, "load_eval_index", lambda *a, **k: ui.EvalIndex(hashes=frozenset({SAMPLE_SHA})))
-    next(b for b in at.button if b.label == "Run analysis").click().run()
-    assert not at.exception
-    assert any("held-out" in e.value.lower() for e in at.error)
-    assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
+        # 2. Live run on invalid JSON deducts 0 credits.
+        mock_toggle = next(t for t in at.sidebar.toggle if "Mock LLM" in t.label)
+        mock_toggle.set_value(False).run()
+        report_select = next(s for s in at.selectbox if "Development report" in s.label)
+        report_select.set_value("bad.json").run()
+        next(b for b in at.button if b.label == "Run analysis").click().run()
+        assert not at.exception
+        assert any("not valid JSON" in e.value for e in at.error)
+        assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
 
-    # 5. Live Method C and live Compare A/B/C each deduct exactly 1 credit and update sidebar caption.
-    monkeypatch.setattr(ui, "load_eval_index", lambda *a, **k: ui.EvalIndex())
-    stub_outcome = ui.run_method(good_report, "C", mock=True, out_dir=tmp_path / "stub_out")
-    monkeypatch.setattr(ui, "run_method", lambda *a, **k: stub_outcome)
-    next(b for b in at.button if b.label == "Run analysis").click().run()
-    assert not at.exception
-    assert limiter.get_quota_status("eval1", "standard").hourly_used == 1
-    assert any("4/5" in c.value and "9/10" in c.value for c in at.sidebar.caption)
+        # 3. Live run when concurrency slot is full fails fast and deducts 0 credits.
+        report_select = next(s for s in at.selectbox if "Development report" in s.label)
+        report_select.set_value("good.json").run()
+        with limiter.concurrency_slot():
+            next(b for b in at.button if b.label == "Run analysis").click().run()
+        assert not at.exception
+        assert any("Server busy" in e.value for e in at.error)
+        assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
 
-    next(b for b in at.button if b.label == "Run A, B and C").click().run()
-    assert not at.exception
-    assert limiter.get_quota_status("eval1", "standard").hourly_used == 2
-    assert any("3/5" in c.value and "8/10" in c.value for c in at.sidebar.caption)
+        # 4. Held-out report rejection deducts 0 credits.
+        monkeypatch.setattr(ui, "load_eval_index", lambda *a, **k: ui.EvalIndex(hashes=frozenset({SAMPLE_SHA})))
+        next(b for b in at.button if b.label == "Run analysis").click().run()
+        assert not at.exception
+        assert any("held-out" in e.value.lower() for e in at.error)
+        assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
+
+        # 5. Live Compare failing in Baseline B before Method C deducts 0 credits.
+        monkeypatch.setattr(ui, "load_eval_index", lambda *a, **k: ui.EvalIndex())
+        stub_outcome = ui.run_method(good_report, "C", mock=True, out_dir=tmp_path / "stub_out")
+
+        def fail_on_b(path, method, *a, **k):
+            if method == "B":
+                raise WarninglistsMissing("missing")
+            return stub_outcome
+
+        monkeypatch.setattr(ui, "run_method", fail_on_b)
+        next(b for b in at.button if b.label == "Run A, B and C").click().run()
+        assert not at.exception
+        assert any("MISP warning lists" in e.value for e in at.error)
+        assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
+
+        # 6. Live Method C and live Compare A/B/C each deduct exactly 1 credit and update sidebar caption.
+        monkeypatch.setattr(ui, "run_method", lambda *a, **k: stub_outcome)
+        next(b for b in at.button if b.label == "Run analysis").click().run()
+        assert not at.exception
+        assert limiter.get_quota_status("eval1", "standard").hourly_used == 1
+        assert any("1/2" in c.value for c in at.sidebar.caption)
+
+        next(b for b in at.button if b.label == "Run A, B and C").click().run()
+        assert not at.exception
+        assert limiter.get_quota_status("eval1", "standard").hourly_used == 2
+        assert any("0/2" in c.value for c in at.sidebar.caption)
+
+        # 7. After quota exhaustion, live run is blocked while Mock LLM and Baseline A still work.
+        next(b for b in at.button if b.label == "Run analysis").click().run()
+        assert not at.exception
+        assert any("quota" in e.value.lower() for e in at.error)
+
+        mock_toggle = next(t for t in at.sidebar.toggle if "Mock LLM" in t.label)
+        mock_toggle.set_value(True).run()
+        next(b for b in at.button if b.label == "Run analysis").click().run()
+        assert not at.exception
+        assert not any("quota" in e.value.lower() for e in at.error)
+    finally:
+        rl.reset_limiter_for_tests(prev_limiter)

@@ -226,14 +226,6 @@ class RateLimiter:
         )
 
     def _raise_if_exhausted(self, user_events: deque[float], now: float) -> None:
-        hour_cutoff = now - _HOUR_SECONDS
-        hourly_events = deque(ts for ts in user_events if ts > hour_cutoff)
-        if len(hourly_events) >= self.llm_hourly_limit:
-            retry = self._retry_after(hourly_events, now, _HOUR_SECONDS)
-            raise QuotaExceededError(
-                f"Hourly live LLM limit reached ({self.llm_hourly_limit}/hour). Try again later.",
-                retry_after_seconds=retry,
-            )
         if len(user_events) >= self.llm_daily_limit:
             retry = self._retry_after(user_events, now, _DAY_SECONDS)
             raise QuotaExceededError(
@@ -244,6 +236,14 @@ class RateLimiter:
             retry = self._retry_after(self._global_llm_runs, now, _DAY_SECONDS)
             raise QuotaExceededError(
                 f"Global daily live LLM limit reached ({self.llm_global_daily_limit}/day).",
+                retry_after_seconds=retry,
+            )
+        hour_cutoff = now - _HOUR_SECONDS
+        hourly_events = deque(ts for ts in user_events if ts > hour_cutoff)
+        if len(hourly_events) >= self.llm_hourly_limit:
+            retry = self._retry_after(hourly_events, now, _HOUR_SECONDS)
+            raise QuotaExceededError(
+                f"Hourly live LLM limit reached ({self.llm_hourly_limit}/hour). Try again later.",
                 retry_after_seconds=retry,
             )
 
