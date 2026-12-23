@@ -15,7 +15,11 @@ fi
 
 PYTHON="${PYTHON:-}"
 if [ -z "$PYTHON" ]; then
-  if command -v python >/dev/null 2>&1; then
+  if [ -x ".venv/bin/python" ]; then
+    PYTHON=".venv/bin/python"
+  elif [ -x ".venv/bin/python3" ]; then
+    PYTHON=".venv/bin/python3"
+  elif command -v python >/dev/null 2>&1; then
     PYTHON="python"
   else
     PYTHON="python3"

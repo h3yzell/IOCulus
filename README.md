@@ -329,11 +329,12 @@ In the Homedroid dashboard, add a **Git deployment** with:
 | Repository | `https://github.com/h3yzell/IOCulus.git` *(private: supply a read-only GitHub PAT)* |
 | Branch | `main` |
 | Runtime | Python |
-| Install / build command | `pip install -r requirements.txt` |
+| Install / build command | *(leave empty — Python runtime auto-installs `requirements.txt` into `.venv`; if set, use `.venv/bin/pip install -r requirements.txt`)* |
 | Start command | `sh start.sh` |
 | Environment variables | `IOCULUS_USERS_FILE` (accounts file, see *Login accounts*). Optional provider keys (e.g. `DEEPSEEK_API_KEY`); Mock LLM works without any |
 
 Notes:
+- Homedroid's Alpine Linux environment enforces PEP 668 (`externally-managed-environment`) on system `pip`, so running bare `pip install -r requirements.txt` fails outside `.venv`. Both `start.sh` and `.homedroid/pipeline.json` automatically prefer `.venv/bin/python`.
 - Homedroid sets `PORT` automatically; `start.sh` falls back to `8501` if unset.
 - `load_dotenv()` never overrides environment variables already configured in the dashboard.
 - Create the accounts file on the device before deploying, or the UI stays locked. Keep it outside
