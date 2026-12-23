@@ -16,6 +16,7 @@ import csv
 import json
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -27,7 +28,8 @@ from pathlib import Path
 from .classifier import DEFAULT_MODEL
 from .cli import DEFAULT_OUT_DIR, run_report
 from .models import ExtractionResult, Prediction
-from .parser import extract, load_report
+from .parser import MAX_REPORT_MB, extract, load_report
+from .ratelimit import QuotaExceededError, ServerBusyError
 from .warninglists import WarninglistsMissing
 
 DEV_DIR = Path("data") / "raw" / "dev"
@@ -35,6 +37,8 @@ EVAL_DIR = Path("data") / "raw" / "eval"
 MANIFEST_PATH = Path("data") / "manifest.csv"
 # UI runs never write into the evaluation outputs under data/processed/{predictions,stix}.
 UI_OUT_DIR = DEFAULT_OUT_DIR / "ui_runs"
+SESSION_RUNS_ROOT = Path(tempfile.gettempdir()) / "ioculus_sessions"
+UI_MAX_UPLOAD_MB = 25
 
 METHODS = ("A", "B", "C")
 METHOD_TITLES = {
@@ -369,6 +373,69 @@ class HeldOutReport(ValueError):
     """The report belongs to the held-out evaluation split and must not be used."""
 
 
+class UploadTooLargeError(ValueError):
+    """The uploaded report exceeds the configured UI upload limit."""
+
+    def __init__(self, message: str, *, limit_mb: int) -> None:
+        super().__init__(message)
+        self.limit_mb = limit_mb
+
+
+class ModelNotAllowedError(ValueError):
+    """The requested model is not enabled for the signed-in user's role."""
+
+
+def get_max_upload_mb() -> int:
+    """UI upload limit in MB (`IOCULUS_MAX_UPLOAD_MB`, default 25, clamped to 1..MAX_REPORT_MB)."""
+    raw = os.environ.get("IOCULUS_MAX_UPLOAD_MB")
+    if raw is None or not raw.strip():
+        return min(UI_MAX_UPLOAD_MB, MAX_REPORT_MB)
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return min(UI_MAX_UPLOAD_MB, MAX_REPORT_MB)
+    return max(1, min(value, MAX_REPORT_MB))
+
+
+def validate_upload_size(data: bytes, max_mb: int | None = None) -> None:
+    """Reject uploaded bytes larger than `max_mb` (defaults to `get_max_upload_mb()`)."""
+    limit = get_max_upload_mb() if max_mb is None else max_mb
+    size_mb = len(data) / 1_000_000
+    if size_mb > limit:
+        raise UploadTooLargeError(
+            f"Upload is {size_mb:.1f} MB (limit {limit} MB)",
+            limit_mb=limit,
+        )
+
+
+def standard_model_allowlist() -> tuple[str, ...]:
+    """Models allowed for `standard` users (`IOCULUS_STANDARD_MODELS`, else all `MODEL_CHOICES`)."""
+    raw = os.environ.get("IOCULUS_STANDARD_MODELS", "")
+    parsed = tuple(m.strip() for m in raw.split(",") if m.strip())
+    return parsed if parsed else MODEL_CHOICES
+
+
+def allowed_models_for_role(role: str) -> tuple[str, ...]:
+    """Selectable model list for a user role."""
+    if role.strip().lower() == "admin":
+        return MODEL_CHOICES
+    return standard_model_allowlist()
+
+
+def validate_model_for_role(
+    model: str | None,
+    role: str,
+    *,
+    method: str,
+    mock: bool,
+) -> None:
+    """Enforce the role model allowlist for live Method C runs."""
+    if role.strip().lower() == "admin" or method.upper() != "C" or mock:
+        return
+    if not model or model not in standard_model_allowlist():
+        raise ModelNotAllowedError(f"Model {model!r} is not enabled for role {role!r}.")
+
+
 def held_out_reason(report_name: str, sample_sha256: str | None, index: EvalIndex) -> str | None:
     if report_name.lower() in index.names:
         return f"{report_name} is listed in the eval split of {MANIFEST_PATH.as_posix()}"
@@ -387,8 +454,14 @@ def safe_report_name(upload_name: str | None) -> str:
 
 
 @contextmanager
-def staged_upload(data: bytes, upload_name: str | None) -> Iterator[Path]:
+def staged_upload(
+    data: bytes,
+    upload_name: str | None,
+    *,
+    max_mb: int | None = None,
+) -> Iterator[Path]:
     """Write uploaded bytes to a fresh temp folder (never into data/) and delete it afterwards."""
+    validate_upload_size(data, max_mb=max_mb)
     tmp = Path(tempfile.mkdtemp(prefix="ioculus_upload_"))
     try:
         path = tmp / safe_report_name(upload_name)
@@ -396,6 +469,85 @@ def staged_upload(data: bytes, upload_name: str | None) -> Iterator[Path]:
         yield path
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def prune_stale_session_dirs(
+    root: Path = SESSION_RUNS_ROOT,
+    *,
+    max_age_seconds: int = 3600,
+    now: float | None = None,
+) -> int:
+    """Remove session output folders under `root` older than `max_age_seconds`."""
+    if not root.is_dir():
+        return 0
+    current = time.time() if now is None else now
+    removed = 0
+    for child in root.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            continue
+        if child.resolve() == root.resolve() or not is_inside(child, root):
+            continue
+        try:
+            age = current - child.stat().st_mtime
+        except OSError:
+            continue
+        if age > max_age_seconds:
+            shutil.rmtree(child, ignore_errors=True)
+            if not child.exists():
+                removed += 1
+    return removed
+
+
+def create_session_out_dir(
+    root: Path = SESSION_RUNS_ROOT,
+    *,
+    max_age_seconds: int = 3600,
+) -> Path:
+    """Create an isolated temp output folder for one UI session and prune stale siblings."""
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    prune_stale_session_dirs(root, max_age_seconds=max_age_seconds)
+    session_dir = root / f"sess_{secrets.token_hex(12)}"
+    session_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
+    return session_dir
+
+
+def cleanup_session_out_dir(path: Path | None, root: Path = SESSION_RUNS_ROOT) -> None:
+    """Delete a single session output folder only if it resolves strictly inside `root`."""
+    if path is None:
+        return
+    if path.resolve() == root.resolve() or not is_inside(path, root):
+        return
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def validate_report_input(
+    report_path: Path,
+    *,
+    eval_index: EvalIndex | None = None,
+    report_name: str | None = None,
+    max_mb: int | None = None,
+) -> None:
+    """Validate report name, size, JSON structure, and held-out split before any LLM call."""
+    name = report_name or report_path.name
+    index = eval_index or EvalIndex()
+
+    reason = held_out_reason(name, None, index)
+    if reason:
+        raise HeldOutReport(f"Refused: {reason}. The eval split is held out until the final evaluation.")
+
+    if max_mb is not None:
+        size_mb = report_path.stat().st_size / 1_000_000
+        if size_mb > max_mb:
+            raise UploadTooLargeError(
+                f"{name} is {size_mb:.1f} MB (limit {max_mb} MB)",
+                limit_mb=max_mb,
+            )
+
+    report = load_report(report_path)
+    reason = held_out_reason(name, extract(report, name).sample_sha256, index)
+    del report
+    if reason:
+        raise HeldOutReport(f"Refused: {reason}. The eval split is held out until the final evaluation.")
 
 
 # ---------------------------------------------------------------- running the pipeline
@@ -440,17 +592,23 @@ def run_method(
     out_dir: Path = UI_OUT_DIR,
     eval_index: EvalIndex | None = None,
     report_name: str | None = None,
+    role: str | None = None,
+    max_mb: int | None = None,
+    skip_validation: bool = False,
 ) -> RunOutcome:
     """Run the existing pipeline (`ioculus.cli.run_report`) on one report for the UI.
 
-    Before running, the report is loaded with the pipeline's own guard
-    (`load_report`: 200 MB limit, JSON object) and refused if it is in the
-    held-out eval split. `model` is ignored for A/B and in mock mode, where the
-    pipeline's own default ("mock-deepseek") is used, as with `--mock` on the CLI.
+    Before running, the report is checked against the optional role model
+    allowlist, size guard, JSON object guard (`load_report`), and held-out eval
+    split (unless `skip_validation=True` after a caller already ran
+    `validate_report_input`). `model` is ignored for A/B and in mock mode, where
+    the pipeline's own default ("mock-deepseek") is used, as with `--mock` on the CLI.
     """
     method = method.upper()
     if method not in METHODS:
         raise ValueError(f"Unsupported method {method!r} (expected A, B or C)")
+    if role is not None:
+        validate_model_for_role(model, role, method=method, mock=mock)
     ensure_ui_out_dir(out_dir)
     name = report_name or report_path.name
     index = eval_index or EvalIndex()
@@ -458,13 +616,8 @@ def run_method(
     t0 = time.perf_counter()
     # A held-out file name is refused before the file is even opened; a renamed
     # held-out report is caught by its sample hash once the guarded load succeeds.
-    reason = held_out_reason(name, None, index)
-    if not reason:
-        report = load_report(report_path)
-        reason = held_out_reason(name, extract(report, name).sample_sha256, index)
-        del report
-    if reason:
-        raise HeldOutReport(f"Refused: {reason}. The eval split is held out until the final evaluation.")
+    if not skip_validation:
+        validate_report_input(report_path, eval_index=index, report_name=name, max_mb=max_mb)
 
     use_model = model if (method == "C" and not mock) else None
     extraction, preds, audit_path, stix_path = run_report(
@@ -526,6 +679,12 @@ def redact_secrets(text: str, environ: Mapping[str, str] | None = None) -> str:
     return _SECRET_RE.sub("[redacted]", out)
 
 
+_TEMP_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:)?[^\s'\"]*ioculus_(?:sessions|upload_)[^\s'\"]*",
+    re.IGNORECASE,
+)
+
+
 def describe_error(err: BaseException) -> tuple[str, str]:
     """(headline, detail) for a failed run.
 
@@ -533,9 +692,17 @@ def describe_error(err: BaseException) -> tuple[str, str]:
     is the exception message, which may quote report content, so it must be
     shown as plain text only.
     """
-    detail = redact_secrets(f"{type(err).__name__}: {err}")
+    detail = _TEMP_PATH_RE.sub("[temp-path]", redact_secrets(f"{type(err).__name__}: {err}"))
     if isinstance(err, HeldOutReport):
         headline = "This report belongs to the held-out evaluation set, so it was not analysed."
+    elif isinstance(err, UploadTooLargeError):
+        headline = f"The uploaded report exceeds the {err.limit_mb} MB size limit and was refused."
+    elif isinstance(err, ServerBusyError):
+        headline = "Server busy, try again shortly."
+    elif isinstance(err, QuotaExceededError):
+        headline = "Live LLM quota reached. You can still use Mock LLM or Baselines A and B."
+    elif isinstance(err, ModelNotAllowedError):
+        headline = "This model is not enabled for your account role."
     elif isinstance(err, UnicodeDecodeError):
         headline = "The file is not UTF-8 text, so it cannot be a CAPEv2 JSON report."
     elif isinstance(err, json.JSONDecodeError):

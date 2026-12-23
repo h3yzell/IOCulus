@@ -6,7 +6,7 @@ Run from the project folder:
 The UI adds no detection logic. It calls the pipeline in-process through
 `ioculus.ui_helpers.run_method`, which calls `ioculus.cli.run_report` (parser ->
 Baseline A / Baseline B / LLM classifier + evidence verifier -> STIX 2.1).
-Outputs go to data/processed/ui_runs/, never to the evaluation outputs.
+Outputs go to session-isolated temporary folders, never to the evaluation outputs.
 
 SECURITY RULES FOR THIS FILE (report content is malware-controlled):
 - Text that comes from a report, a prediction or an uploaded file is shown ONLY
@@ -21,6 +21,7 @@ SECURITY RULES FOR THIS FILE (report content is malware-controlled):
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -32,7 +33,7 @@ import streamlit as st
 
 from ioculus import ui_helpers as ui
 from ioculus.classifier import check_provider_key
-from ioculus.parser import MAX_REPORT_MB
+from ioculus.ratelimit import get_limiter
 
 log = logging.getLogger("ioculus.ui")
 
@@ -173,18 +174,72 @@ def init_state() -> None:
         st.session_state.setdefault(k, v)
 
 
+def current_user_identity() -> tuple[str, str]:
+    """Read `(username, role)` from `st.session_state['auth_user']` if set.
+
+    Uses duck-typing so `app.py` has no import coupling to the teammate's auth
+    module; defaults to `('local', 'admin')` while unauthenticated in local dev,
+    and fails least-privilege to `'standard'` if an auth object omits `role`.
+    """
+    auth_user = st.session_state.get("auth_user")
+    if auth_user is None:
+        return ("local", "admin")
+    username = str(getattr(auth_user, "username", "unknown")).strip() or "unknown"
+    role = str(getattr(auth_user, "role", "standard")).strip().lower() or "standard"
+    return (username, role)
+
+
+def effective_upload_limit_mb() -> int:
+    """Upload cap aligned between `ui.get_max_upload_mb()` and Streamlit's server setting."""
+    configured_limit = st.get_option("server.maxUploadSize")
+    max_ui_mb = ui.get_max_upload_mb()
+    return min(max_ui_mb, int(configured_limit)) if configured_limit else max_ui_mb
+
+
+def get_session_out_dir() -> Path:
+    """Return this session's isolated temporary output directory, refreshing its mtime."""
+    existing = st.session_state.get("session_out_dir")
+    if isinstance(existing, Path) and existing.is_dir() and ui.is_inside(existing, ui.SESSION_RUNS_ROOT):
+        try:
+            os.utime(existing, None)
+        except OSError:
+            pass
+        return existing
+    session_dir = ui.create_session_out_dir()
+    st.session_state["session_out_dir"] = session_dir
+    return session_dir
+
+
 @contextmanager
-def report_path(choice: InputChoice) -> Iterator[Path]:
+def report_path(choice: InputChoice, *, max_mb: int | None = None) -> Iterator[Path]:
     """The report file for a run: a listed dev report, or the upload in a temp folder."""
     if choice.kind == "dev":
         yield ui.resolve_dev_report(choice.name)
     else:
-        with ui.staged_upload(choice.upload.getvalue(), choice.upload.name) as path:
+        with ui.staged_upload(choice.upload.getvalue(), choice.upload.name, max_mb=max_mb) as path:
             yield path
 
 
+def render_quota_caption(slot: Any, username: str, role: str) -> None:
+    if role.strip().lower() == "admin" or slot is None:
+        return
+    qs = get_limiter().get_quota_status(username, role)
+    extra = (
+        f" · global **{qs.global_daily_remaining}/{qs.global_daily_limit}**"
+        if qs.global_daily_remaining < qs.daily_remaining
+        else ""
+    )
+    slot.caption(
+        f":material/speed: Live LLM quota: **{qs.hourly_remaining}/{qs.hourly_limit}** "
+        f"this hour · **{qs.daily_remaining}/{qs.daily_limit}** today{extra}"
+    )
+
+
 # ---------------------------------------------------------------- sidebar
-def render_sidebar() -> Settings:
+def render_sidebar(username: str, role: str) -> tuple[Settings, Any]:
+    is_admin = role.strip().lower() == "admin"
+    model_choices = ui.allowed_models_for_role(role)
+    quota_slot = None
     with st.sidebar:
         st.subheader("Classification method", anchor=False)
         method = st.radio(
@@ -203,13 +258,18 @@ def render_sidebar() -> Settings:
             value=True,
             help="A deterministic fake LLM: no API call, no key, no report data leaves this machine.",
         )
+        model_help = (
+            "Type another model name to use a different provider."
+            if is_admin
+            else "Choose from the approved models for your account."
+        )
         model = st.selectbox(
             "Model",
-            ui.MODEL_CHOICES,
+            model_choices,
             index=0,
             disabled=mock,
-            accept_new_options=True,
-            help="Type another model name to use a different provider.",
+            accept_new_options=is_admin,
+            help=model_help,
         )
         provider, env_var, configured = check_provider_key(model)
         if mock:
@@ -220,12 +280,16 @@ def render_sidebar() -> Settings:
             st.badge(f"{env_var} not set", icon=":material/key_off:", color="red")
             st.caption("Add it to `.env`, or turn on Mock LLM.")
 
+        if not is_admin:
+            quota_slot = st.empty()
+            render_quota_caption(quota_slot, username, role)
+
         st.divider()
-        st.caption(":material/folder: **Outputs** are saved to `data/processed/ui_runs/`, "
-                   "separate from the evaluation outputs.")
+        st.caption(":material/folder: Outputs are stored in an isolated temporary session folder "
+                   "and removed automatically.")
         st.caption(":material/shield: **Untrusted input.** Report content is shown as plain "
                    "text only. URLs in reports are never opened.")
-    return Settings(method=method, mock=mock, model=model, key_configured=configured)
+    return Settings(method=method, mock=mock, model=model, key_configured=configured), quota_slot
 
 
 # ---------------------------------------------------------------- header and input
@@ -271,8 +335,7 @@ def render_input(settings: Settings) -> tuple[InputChoice | None, bool]:
                 )
                 choice = InputChoice("dev", name, f"dev:{name}")
         else:
-            configured_limit = st.get_option("server.maxUploadSize")
-            upload_limit_mb = min(MAX_REPORT_MB, int(configured_limit)) if configured_limit else MAX_REPORT_MB
+            upload_limit_mb = effective_upload_limit_mb()
             upload = pick_col.file_uploader(
                 "CAPEv2 report (.json)",
                 type=["json"],
@@ -297,15 +360,28 @@ def render_input(settings: Settings) -> tuple[InputChoice | None, bool]:
 
 
 # ---------------------------------------------------------------- running
-def run_analysis(choice: InputChoice, settings: Settings) -> None:
+def run_analysis(choice: InputChoice, settings: Settings, username: str, role: str) -> None:
     st.session_state.run_error = None
     try:
         with st.spinner(f"Running Method {settings.method}…", show_time=True):
-            with report_path(choice) as path:
-                outcome = ui.run_method(
-                    path, settings.method, model=settings.model, mock=settings.mock,
-                    eval_index=ui.load_eval_index(), report_name=choice.name,
-                )
+            with get_limiter().concurrency_slot():
+                upload_limit = effective_upload_limit_mb() if choice.kind == "upload" else None
+                with report_path(choice, max_mb=upload_limit) as path:
+                    index = ui.load_eval_index()
+                    ui.validate_model_for_role(
+                        settings.model, role, method=settings.method, mock=settings.mock,
+                    )
+                    ui.validate_report_input(
+                        path, eval_index=index, report_name=choice.name, max_mb=upload_limit,
+                    )
+                    out_dir = get_session_out_dir()
+                    if settings.method == "C" and not settings.mock:
+                        get_limiter().consume_llm_quota(username, role)
+                    outcome = ui.run_method(
+                        path, settings.method, model=settings.model, mock=settings.mock,
+                        out_dir=out_dir, eval_index=index, report_name=choice.name,
+                        role=role, max_mb=upload_limit, skip_validation=True,
+                    )
     except Exception as err:  # every failure becomes a clear message instead of a traceback
         log.exception("IOCulus UI run failed")
         st.session_state.outcome = None
@@ -316,17 +392,32 @@ def run_analysis(choice: InputChoice, settings: Settings) -> None:
     st.session_state.run_id += 1
 
 
-def run_compare(choice: InputChoice, settings: Settings) -> None:
+def run_compare(choice: InputChoice, settings: Settings, username: str, role: str) -> None:
     st.session_state.compare_error = None
     try:
         with st.spinner("Running Methods A, B and C…", show_time=True):
-            with report_path(choice) as path:
-                index = ui.load_eval_index()
-                outcomes = {
-                    m: ui.run_method(path, m, model=settings.model, mock=settings.mock,
-                                     eval_index=index, report_name=choice.name)
-                    for m in ui.METHODS
-                }
+            with get_limiter().concurrency_slot():
+                upload_limit = effective_upload_limit_mb() if choice.kind == "upload" else None
+                with report_path(choice, max_mb=upload_limit) as path:
+                    index = ui.load_eval_index()
+                    ui.validate_model_for_role(
+                        settings.model, role, method="C", mock=settings.mock,
+                    )
+                    ui.validate_report_input(
+                        path, eval_index=index, report_name=choice.name, max_mb=upload_limit,
+                    )
+                    out_dir = get_session_out_dir()
+                    if not settings.mock:
+                        get_limiter().check_llm_quota(username, role)
+                    outcomes: dict[str, ui.RunOutcome] = {}
+                    for m in ui.METHODS:
+                        if m == "C" and not settings.mock:
+                            get_limiter().consume_llm_quota(username, role)
+                        outcomes[m] = ui.run_method(
+                            path, m, model=settings.model, mock=settings.mock,
+                            out_dir=out_dir, eval_index=index, report_name=choice.name,
+                            role=role, max_mb=upload_limit, skip_validation=True,
+                        )
     except Exception as err:  # every failure becomes a clear message instead of a traceback
         log.exception("IOCulus UI comparison failed")
         st.session_state.compare = None
@@ -570,8 +661,7 @@ def render_downloads(outcome: ui.RunOutcome) -> None:
             "that did not fail verification. The audit JSON keeps every candidate with its label, "
             "rationale, evidence and verification notes."
         )
-        with st.expander("Saved files and STIX preview"):
-            st.code(f"{outcome.audit_path}\n{outcome.stix_path}", language=None)
+        with st.expander("STIX 2.1 preview"):
             st.code(outcome.stix_bytes.decode("utf-8"), language="json", height=360)
 
 
@@ -596,7 +686,13 @@ def render_results_tab(current_key: tuple) -> None:
 
 
 # ---------------------------------------------------------------- compare tab
-def render_compare_tab(choice: InputChoice | None, settings: Settings) -> None:
+def render_compare_tab(
+    choice: InputChoice | None,
+    settings: Settings,
+    username: str,
+    role: str,
+    quota_slot: Any = None,
+) -> None:
     intro, action = st.columns([3, 1], vertical_alignment="center")
     intro.markdown("Runs Baselines A and B and Method C on the same report and lists the "
                    "candidates whose labels disagree. Method C uses the LLM settings in the sidebar.")
@@ -605,7 +701,8 @@ def render_compare_tab(choice: InputChoice | None, settings: Settings) -> None:
     if choice is not None and not settings.llm_ready:
         st.caption(":material/key_off: Method C needs an API key in `.env`, or turn on Mock LLM.")
     if clicked and choice is not None:
-        run_compare(choice, settings)
+        run_compare(choice, settings, username, role)
+        render_quota_caption(quota_slot, username, role)
 
     if st.session_state.compare_error:
         render_error(st.session_state.compare_error)
@@ -691,17 +788,19 @@ def render_compare_tab(choice: InputChoice | None, settings: Settings) -> None:
 def main() -> None:
     inject_styles()
     init_state()
-    settings = render_sidebar()
+    username, role = current_user_identity()
+    settings, quota_slot = render_sidebar(username, role)
     render_header()
     choice, run_clicked = render_input(settings)
     if run_clicked and choice is not None:
-        run_analysis(choice, settings)
+        run_analysis(choice, settings, username, role)
+        render_quota_caption(quota_slot, username, role)
 
     results_tab, compare_tab = st.tabs(["Results", "Compare A / B / C"])
     with results_tab:
         render_results_tab(run_key(choice, settings))
     with compare_tab:
-        render_compare_tab(choice, settings)
+        render_compare_tab(choice, settings, username, role, quota_slot)
 
 
 main()
