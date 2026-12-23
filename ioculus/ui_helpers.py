@@ -136,6 +136,80 @@ def classifier_errors(preds: Iterable[Prediction]) -> list[str]:
     return [n for p in preds for n in p.verification_notes if n.startswith(_CLASSIFIER_ERROR_PREFIX)]
 
 
+_ERROR_CATEGORY_ORDER = ("rate_limit", "server_or_network", "auth_or_config", "parse", "other")
+_ERROR_CATEGORY_LABELS = {
+    "rate_limit": "rate limit",
+    "server_or_network": "server/network",
+    "auth_or_config": "auth/config",
+    "parse": "invalid JSON",
+    "other": "other",
+}
+
+
+def classify_error_kind(note: str) -> str:
+    """Bucket a `classifier error: ...` note into a fixed display category."""
+    low = (note or "").lower()
+    if re.search(r"\bhttp\s+429\b", low) or "rate limit" in low or "too many requests" in low or "quota" in low:
+        return "rate_limit"
+    if (
+        re.search(r"\bhttp\s+40[13]\b", low)
+        or "api key" in low
+        or "is not set" in low
+        or "unauthorized" in low
+        or "forbidden" in low
+        or "invalid_api_key" in low
+    ):
+        return "auth_or_config"
+    if "invalid llm json" in low or "did not contain a json object" in low or "validationerror" in low or "jsondecodeerror" in low:
+        return "parse"
+    if (
+        re.search(r"\bhttp\s+(?:408|500|502|503|504|529)\b", low)
+        or "request timeout" in low
+        or "network error" in low
+        or "connectionerror" in low
+        or "sslerror" in low
+        or "overloaded" in low
+        or "timed out" in low
+    ):
+        return "server_or_network"
+    return "other"
+
+
+def classifier_error_breakdown(errors: Iterable[str]) -> dict[str, int]:
+    """Count non-zero error categories in a fixed display order."""
+    counts = {kind: 0 for kind in _ERROR_CATEGORY_ORDER}
+    for note in errors:
+        kind = classify_error_kind(note)
+        counts[kind] += 1
+    return {kind: counts[kind] for kind in _ERROR_CATEGORY_ORDER if counts[kind] > 0}
+
+
+def format_classifier_error_banner(
+    failed_count: int,
+    total_count: int,
+    errors: Sequence[str],
+) -> str:
+    """Build fixed-text + integer-count warning copy without untrusted report text."""
+    breakdown = classifier_error_breakdown(errors)
+    parts = [f"{count} {_ERROR_CATEGORY_LABELS[kind]}" for kind, count in breakdown.items()]
+    summary = f" ({', '.join(parts)})" if parts else ""
+    header = (
+        f"The LLM call failed for {failed_count} of {total_count} candidates{summary}. "
+        "They defaulted to Uncertain and are not exported."
+    )
+    if "auth_or_config" in breakdown:
+        advice = " Check the API key, endpoint URL, and account permissions, then run again."
+    elif "rate_limit" in breakdown:
+        advice = " Wait a moment for the provider rate limit to reset (or lower concurrency), then run again."
+    elif "server_or_network" in breakdown:
+        advice = " The provider API or network had a transient outage; wait a moment and run again."
+    elif "parse" in breakdown:
+        advice = " The model returned malformed JSON; try running again or switching models."
+    else:
+        advice = " Check the API key, credit, and network, then run again."
+    return header + advice
+
+
 # ---------------------------------------------------------------- table rows, filters, counts
 def shorten(text: str, limit: int = RATIONALE_PREVIEW_CHARS) -> str:
     """Collapse whitespace and cut `text` to `limit` characters with an ellipsis."""

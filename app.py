@@ -512,9 +512,11 @@ def render_alerts(outcome: ui.RunOutcome, current_key: tuple) -> None:
     errors = ui.classifier_errors(outcome.predictions)
     if errors:
         st.warning(
-            f"The LLM call failed for {len(errors)} of {outcome.summary.total} candidates. They "
-            "defaulted to Uncertain and are not exported. Check the API key, credit and network, "
-            "then run again.",
+            ui.format_classifier_error_banner(
+                outcome.summary.classifier_errors,
+                outcome.summary.total,
+                errors,
+            ),
             icon=":material/cloud_off:",
         )
         st.code(ui.redact_secrets(errors[0]), language=None, wrap_lines=True)
