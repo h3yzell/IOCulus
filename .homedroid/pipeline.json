@@ -2,7 +2,7 @@
   "steps": [
     {
       "name": "Bytecode check",
-      "run": "python -m compileall -q ioculus app.py"
+      "run": "python -m compileall -q ioculus scripts app.py"
     },
     {
       "name": "Unit tests",
