@@ -2,7 +2,7 @@
   "steps": [
     {
       "name": "Bytecode check",
-      "run": "if [ -x .venv/bin/python ]; then .venv/bin/python -m compileall -q ioculus scripts app.py; else python -m compileall -q ioculus scripts app.py; fi"
+      "run": "if [ -x .venv/bin/python ]; then .venv/bin/python -m compileall -q ioculus scripts app.py login_view.py; else python -m compileall -q ioculus scripts app.py login_view.py; fi"
     },
     {
       "name": "Unit tests",

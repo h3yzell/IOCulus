@@ -32,8 +32,9 @@ import pandas as pd
 import streamlit as st
 
 from ioculus import ui_helpers as ui
-from ioculus.classifier import check_provider_key
+from ioculus.classifier import check_provider_key, load_dotenv
 from ioculus.ratelimit import get_limiter
+from login_view import render_auth_sidebar, render_login
 
 log = logging.getLogger("ioculus.ui")
 
@@ -177,9 +178,9 @@ def init_state() -> None:
 def current_user_identity() -> tuple[str, str]:
     """Read `(username, role)` from `st.session_state['auth_user']` if set.
 
-    Uses duck-typing so `app.py` has no import coupling to the teammate's auth
-    module; defaults to `('local', 'admin')` while unauthenticated in local dev,
-    and fails least-privilege to `'standard'` if an auth object omits `role`.
+    Only called after the login gate in `main()`, so no user in the session means
+    login is off for local development: `('local', 'admin')`. Fails least-privilege
+    to `'standard'` if an auth object omits `role`.
     """
     auth_user = st.session_state.get("auth_user")
     if auth_user is None:
@@ -787,8 +788,13 @@ def render_compare_tab(
 # ---------------------------------------------------------------- page
 def main() -> None:
     inject_styles()
+    load_dotenv()  # the login settings may be in .env
+    user = render_login()
+    if user is None:
+        st.stop()
     init_state()
     username, role = current_user_identity()
+    render_auth_sidebar(user)
     settings, quota_slot = render_sidebar(username, role)
     render_header()
     choice, run_clicked = render_input(settings)

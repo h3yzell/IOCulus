@@ -381,3 +381,8 @@
   be explained from the counts and tested, and there is no extra LLM step for report text to steer.
   The labels underneath still come from the LLM, so a wrong label can still give a wrong level.
 - `sha1` and `md5` reuse the `sha256` advice. The parser only emits `sha256` today.
+- Added the web UI login from `notes/public_deploy_prd.md` (section 3): `ioculus/auth.py` (accounts,
+  roles, salted scrypt hashes) and `login_view.py` (login page, role badge, Log out). It uses the
+  lockout in `ioculus/ratelimit.py`, and the signed-in role turns on the model allowlist and quotas.
+- The app stays locked if the accounts file is missing or has any invalid entry. Only
+  `IOCULUS_AUTH_DISABLED=1` turns the login off, for local development.

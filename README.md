@@ -44,8 +44,11 @@ ioculus/
 │   ├── verifier.py       # deterministic evidence verifier (path, snippet, candidate checks)
 │   ├── stix_export.py    # STIX 2.1 bundle export
 │   ├── cli.py            # unified `python -m ioculus run` end-to-end command
+│   ├── auth.py           # web UI accounts, roles and password checks
+│   ├── ratelimit.py      # login lockout, LLM quotas and concurrency cap
 │   └── ui_helpers.py     # non-UI logic behind the web UI (inputs, rows, filters, counts)
 ├── app.py                # Streamlit web UI (`streamlit run app.py`)
+├── login_view.py         # login page and Log out button for the web UI
 ├── .env.example          # template for provider API keys and model overrides
 ├── .streamlit/config.toml # web UI theme, upload limit and security settings
 ├── static/fonts/         # self-hosted Fira Sans / Fira Code for the web UI (SIL OFL 1.1)
@@ -288,6 +291,30 @@ text only (`st.text`, `st.code`, `st.dataframe`), never as Markdown or HTML; the
 a fixed CSS block in `inject_styles()`; table CSV export is disabled (CSV-injection risk); usage
 telemetry is off; fonts are served locally, so the page makes no third-party requests.
 
+### Login accounts
+
+The web UI needs a login. Without a valid accounts file it stays locked. To work locally without
+one, set `IOCULUS_AUTH_DISABLED=1` in `.env` (never on a public server).
+
+1. Make a password hash. This asks for the password and prints the hash:
+   ```powershell
+   python -c "import getpass; from ioculus.auth import hash_password; print(hash_password(getpass.getpass()))"
+   ```
+2. Put it in `data/auth/users.json` (not in Git), or in another file set with `IOCULUS_USERS_FILE`:
+   ```json
+   {
+     "users": {
+       "nabil": {"role": "admin", "password": "scrypt$16384$8$5$..."},
+       "examiner1": {"role": "standard", "password": "scrypt$16384$8$5$..."}
+     }
+   }
+   ```
+
+`admin` accounts can use any model with no LLM quota. `standard` accounts are limited to the
+approved models and the live LLM quotas. Five failed sign-ins for the same username and IP address
+lock that pair for up to 15 minutes. Refreshing the page signs you out. One invalid account locks the
+whole login; the server log says which one.
+
 ### Deploying on Homedroid
 
 This repo includes `start.sh` (binds Streamlit headless to `$HOST:$PORT` with file watching off)
@@ -304,14 +331,15 @@ In the Homedroid dashboard, add a **Git deployment** with:
 | Runtime | Python |
 | Install / build command | *(leave empty — Python runtime auto-installs `requirements.txt` into `.venv`; if set, use `.venv/bin/pip install -r requirements.txt`)* |
 | Start command | `sh start.sh` |
-| Environment variables | Optional provider keys (e.g. `DEEPSEEK_API_KEY`); Mock LLM works without any |
+| Environment variables | `IOCULUS_USERS_FILE` (accounts file, see *Login accounts*). Optional provider keys (e.g. `DEEPSEEK_API_KEY`); Mock LLM works without any |
 
 Notes:
 - Homedroid's Alpine Linux environment enforces PEP 668 (`externally-managed-environment`) on system `pip`, so running bare `pip install -r requirements.txt` fails outside `.venv`. Both `start.sh` and `.homedroid/pipeline.json` automatically prefer `.venv/bin/python`.
 - Homedroid sets `PORT` automatically; `start.sh` falls back to `8501` if unset.
 - `load_dotenv()` never overrides environment variables already configured in the dashboard.
-- Keep the deployment on your LAN or Tailscale unless you put authentication in front of it,
-  since anyone who can open the UI can upload reports or trigger configured API keys.
+- Create the accounts file on the device before deploying, or the UI stays locked. Keep it outside
+  the deployed checkout so that a new build cannot remove it.
+- Before making the deployment public, follow `notes/public_deploy_runbook.md`.
 - On a phone with limited RAM, you can optionally set `STREAMLIT_SERVER_MAX_UPLOAD_SIZE=50`
   (and `STREAMLIT_SERVER_MAX_MESSAGE_SIZE=50`) in the deployment environment.
 

@@ -31,7 +31,7 @@ jobs:
         run: mypy ioculus
 
       - name: Syntax check (compileall)
-        run: python -m compileall -q ioculus scripts app.py
+        run: python -m compileall -q ioculus scripts app.py login_view.py
 
       - name: Test (pytest)
         run: python -m pytest

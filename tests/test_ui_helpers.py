@@ -208,6 +208,12 @@ def test_unverified_malicious_next_step_depends_on_the_method():
         assert ui.next_step("ip", "benign", None, method) == ui.NEXT_STEPS["ip", "benign"]
 
 
+@pytest.fixture(autouse=True)
+def login_off(monkeypatch):
+    """These tests cover the workspace behind the login; tests/test_login_view.py covers the login."""
+    monkeypatch.setenv("IOCULUS_AUTH_DISABLED", "1")
+
+
 # ---------------------------------------------------------------- the page itself (no browser)
 @pytest.fixture
 def run_app(sample_report_file, tmp_path, test_warninglists, monkeypatch):
