@@ -135,6 +135,44 @@ def test_classifier_errors_are_told_apart_from_verification_failures():
     assert not ui.is_classifier_error(_pred(verified=False, notes=["no evidence cited"]))
 
 
+@pytest.mark.parametrize("note, expected", [
+    ("classifier error: DeepSeek API HTTP 429: Too Many Requests", "rate_limit"),
+    ("classifier error: Anthropic API HTTP 529: overloaded", "server_or_network"),
+    ("classifier error: request timeout: Read timed out", "server_or_network"),
+    ("classifier error: network error (SSLError): cert verify failed", "server_or_network"),
+    ("classifier error: OpenAI API HTTP 401: invalid_api_key", "auth_or_config"),
+    ("classifier error: GEMINI_API_KEY is not set.", "auth_or_config"),
+    ("classifier error: invalid LLM JSON response: no JSON object", "parse"),
+    ("classifier error: invalid LLM JSON response: HTTP 429 quota exceeded api key", "parse"),
+    ("classifier error: OpenAI API HTTP 401: quota message in body", "auth_or_config"),
+    ("classifier error: something unexpected happened", "other"),
+])
+def test_classify_error_kind_buckets_notes(note, expected):
+    assert ui.classify_error_kind(note) == expected
+
+
+def test_classifier_error_breakdown_and_banner_stay_fixed_text():
+    errors = [
+        "classifier error: DeepSeek API HTTP 429: <script>alert(1)</script> sk-secret1234567890",
+        "classifier error: DeepSeek API HTTP 429: slow down",
+        "classifier error: request timeout: timed out",
+        "classifier error: invalid LLM JSON response: broken",
+    ]
+    assert ui.classifier_error_breakdown(errors) == {
+        "rate_limit": 2,
+        "server_or_network": 1,
+        "parse": 1,
+    }
+    banner = ui.format_classifier_error_banner(4, 10, errors)
+    assert "4 of 10 candidates" in banner
+    assert "2 rate limit" in banner
+    assert "1 server/network" in banner
+    assert "1 invalid JSON" in banner
+    assert "rate limit" in banner.lower()
+    assert "<script>" not in banner
+    assert "sk-secret" not in banner
+
+
 def test_count_stix_indicators_matches_exported_bundle():
     extraction = ExtractionResult(report_file="r.json", sample_sha256=SAMPLE_SHA, candidates=[
         Candidate(type="ip", value="93.184.216.34", sources=["network.hosts[0].ip"]),
