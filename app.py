@@ -242,19 +242,22 @@ def render_input(settings: Settings) -> tuple[InputChoice | None, bool]:
     with st.container(border=True):
         st.subheader("Report", anchor=False)
         src_col, pick_col, run_col = st.columns([1.3, 3.2, 1.2], vertical_alignment="bottom")
+        dev_names = [p.name for p in ui.list_dev_reports()]
         source = src_col.segmented_control(
-            "Source", [SOURCE_DEV, SOURCE_UPLOAD], default=SOURCE_DEV, required=True,
+            "Source",
+            [SOURCE_DEV, SOURCE_UPLOAD],
+            default=SOURCE_DEV if dev_names else SOURCE_UPLOAD,
+            required=True,
         )
         choice: InputChoice | None = None
         if source == SOURCE_DEV:
-            names = [p.name for p in ui.list_dev_reports()]
-            if not names:
+            if not dev_names:
                 pick_col.warning("No reports in `data/raw/dev`. See *Getting the data* in the README.")
             else:
                 name = pick_col.selectbox(
                     "Development report (data/raw/dev)",
-                    names,
-                    index=names.index(DEFAULT_DEV_REPORT) if DEFAULT_DEV_REPORT in names else 0,
+                    dev_names,
+                    index=dev_names.index(DEFAULT_DEV_REPORT) if DEFAULT_DEV_REPORT in dev_names else 0,
                     help="Only the development split is listed. The held-out eval split is never shown.",
                 )
                 choice = InputChoice("dev", name, f"dev:{name}")

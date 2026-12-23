@@ -289,6 +289,32 @@ text only (`st.text`, `st.code`, `st.dataframe`), never as Markdown or HTML; the
 a fixed CSS block in `inject_styles()`; table CSV export is disabled (CSV-injection risk); usage
 telemetry is off; fonts are served locally, so the page makes no third-party requests.
 
+### Deploying on Homedroid
+
+This repo includes `start.sh` (binds Streamlit headless to `$HOST:$PORT` with file watching off)
+and `.homedroid/pipeline.json` (runs bytecode and unit-test checks before Homedroid switches to
+a new build). Because `data/` is gitignored, the UI defaults to **Upload** mode when
+`data/raw/dev` is absent.
+
+In the Homedroid dashboard, add a **Git deployment** with:
+
+| Setting | Value |
+|---|---|
+| Repository | `https://github.com/h3yzell/IOCulus.git` *(private: supply a read-only GitHub PAT)* |
+| Branch | `main` |
+| Runtime | Python |
+| Install / build command | `pip install -r requirements.txt` |
+| Start command | `sh start.sh` |
+| Environment variables | Optional provider keys (e.g. `DEEPSEEK_API_KEY`); Mock LLM works without any |
+
+Notes:
+- Homedroid sets `PORT` automatically; `start.sh` falls back to `8501` if unset.
+- `load_dotenv()` never overrides environment variables already configured in the dashboard.
+- Keep the deployment on your LAN or Tailscale unless you put authentication in front of it,
+  since anyone who can open the UI can upload reports or trigger configured API keys.
+- On a phone with limited RAM, you can optionally set `STREAMLIT_SERVER_MAX_UPLOAD_SIZE=50`
+  (and `STREAMLIT_SERVER_MAX_MESSAGE_SIZE=50`) in the deployment environment.
+
 ---
 
 ## Safety notes
