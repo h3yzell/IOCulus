@@ -1,5 +1,6 @@
 """Tests for the non-UI helpers behind the Streamlit app (`ioculus/ui_helpers.py`)."""
 import json
+import os
 from pathlib import Path
 from typing import get_args
 
@@ -7,6 +8,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import ioculus.parser as parsermod
+import ioculus.ratelimit as rl
 import ioculus.warninglists as wlmod
 from ioculus import ui_helpers as ui
 from ioculus.cli import DEFAULT_OUT_DIR
@@ -412,3 +414,208 @@ def test_compare_all_three_methods_on_one_report(sample_report_file, tmp_path, t
     assert rows["www.ip-adress.com"]["labels"] == {"A": "malicious", "B": "benign", "C": "uncertain"}
     for m in ui.METHODS:
         assert (out_dir / "predictions" / m / "qakbot_demo.json").is_file()
+
+
+# ---------------------------------------------------------------- public deploy guards
+def test_upload_size_limit_rejects_oversize_before_writing(monkeypatch):
+    monkeypatch.delenv("IOCULUS_MAX_UPLOAD_MB", raising=False)
+    assert ui.get_max_upload_mb() == ui.UI_MAX_UPLOAD_MB == 25
+
+    monkeypatch.setenv("IOCULUS_MAX_UPLOAD_MB", "10")
+    assert ui.get_max_upload_mb() == 10
+    monkeypatch.setenv("IOCULUS_MAX_UPLOAD_MB", "999")
+    assert ui.get_max_upload_mb() == parsermod.MAX_REPORT_MB
+    monkeypatch.setenv("IOCULUS_MAX_UPLOAD_MB", "not-a-number")
+    assert ui.get_max_upload_mb() == 25
+
+    big = b"x" * 1_100_000  # 1.1 MB
+    with pytest.raises(ui.UploadTooLargeError) as info:
+        with ui.staged_upload(big, "big.json", max_mb=1):
+            pytest.fail("staged_upload must not yield for oversized data")
+    headline, _ = ui.describe_error(info.value)
+    assert "1 MB" in headline
+
+
+def test_role_model_allowlist_defaults_to_all_choices_and_env_overrides(monkeypatch):
+    monkeypatch.delenv("IOCULUS_STANDARD_MODELS", raising=False)
+    assert ui.standard_model_allowlist() == ui.MODEL_CHOICES
+    assert ui.allowed_models_for_role("standard") == ui.MODEL_CHOICES
+    assert ui.allowed_models_for_role("admin") == ui.MODEL_CHOICES
+
+    # Standard user cannot pass an arbitrary custom model on live Method C.
+    with pytest.raises(ui.ModelNotAllowedError):
+        ui.validate_model_for_role("claude-opus-99", "standard", method="C", mock=False)
+    # Allowed on mock mode or Baselines A/B.
+    ui.validate_model_for_role("claude-opus-99", "standard", method="C", mock=True)
+    ui.validate_model_for_role("claude-opus-99", "standard", method="A", mock=False)
+    # Admin can use any model.
+    ui.validate_model_for_role("claude-opus-99", "admin", method="C", mock=False)
+
+    # Env override narrows standard allowlist without affecting admin.
+    monkeypatch.setenv("IOCULUS_STANDARD_MODELS", "deepseek-flash, gpt-5.4-mini")
+    assert ui.standard_model_allowlist() == ("deepseek-flash", "gpt-5.4-mini")
+    assert ui.allowed_models_for_role("admin") == ui.MODEL_CHOICES
+    ui.validate_model_for_role("gpt-5.4-mini", "standard", method="C", mock=False)
+    with pytest.raises(ui.ModelNotAllowedError):
+        ui.validate_model_for_role("claude-haiku-5-5", "standard", method="C", mock=False)
+
+
+def test_run_method_enforces_role_model_allowlist(sample_report_file, tmp_path):
+    out_dir = tmp_path / "ui_runs"
+    with pytest.raises(ui.ModelNotAllowedError):
+        ui.run_method(
+            sample_report_file, "C", model="expensive-custom-model", mock=False,
+            out_dir=out_dir, role="standard",
+        )
+    assert not out_dir.exists()
+
+
+def test_validate_report_input_rejects_bad_size_held_out_and_json(sample_report_file, tmp_path):
+    # Oversized against explicit max_mb
+    with pytest.raises(ui.UploadTooLargeError):
+        ui.validate_report_input(sample_report_file, max_mb=0)
+
+    # Held-out hash
+    index = ui.EvalIndex(hashes=frozenset({SAMPLE_SHA}))
+    with pytest.raises(ui.HeldOutReport):
+        ui.validate_report_input(sample_report_file, eval_index=index)
+
+    # Invalid JSON
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(b"{broken")
+    with pytest.raises(json.JSONDecodeError):
+        ui.validate_report_input(bad)
+
+    # Valid report passes
+    ui.validate_report_input(sample_report_file, max_mb=25)
+
+
+def test_session_out_dirs_are_isolated_cleaned_and_pruned(tmp_path):
+    root = tmp_path / "sessions"
+    s1 = ui.create_session_out_dir(root=root)
+    s2 = ui.create_session_out_dir(root=root)
+    assert s1 != s2 and s1.is_dir() and s2.is_dir()
+    assert ui.is_inside(s1, root) and ui.is_inside(s2, root)
+
+    # Mark s1 stale and confirm pruning deletes only s1 when creating s3.
+    old_time = s1.stat().st_mtime - 7200
+    os.utime(s1, (old_time, old_time))
+    s3 = ui.create_session_out_dir(root=root, max_age_seconds=3600)
+    assert not s1.exists()
+    assert s2.exists() and s3.exists()
+
+    # Refuses to delete paths outside root (including root itself).
+    outside = tmp_path / "keep_me"
+    outside.mkdir()
+    ui.cleanup_session_out_dir(outside, root=root)
+    ui.cleanup_session_out_dir(root, root=root)
+    assert outside.exists() and root.exists()
+
+    ui.cleanup_session_out_dir(s2, root=root)
+    assert not s2.exists() and s3.exists()
+
+
+def test_describe_error_handles_rate_limit_and_allowlist_errors():
+    assert "Server busy" in ui.describe_error(rl.ServerBusyError("Server busy, try again shortly."))[0]
+    assert "quota" in ui.describe_error(rl.QuotaExceededError("limit hit"))[0].lower()
+    assert "role" in ui.describe_error(ui.ModelNotAllowedError("blocked"))[0].lower()
+
+
+def test_app_sidebar_role_quota_and_hidden_host_paths(sample_report_file, tmp_path, test_warninglists, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(ui, "list_dev_reports", lambda *a, **k: [])
+    monkeypatch.setenv("IOCULUS_STANDARD_MODELS", "deepseek-flash,gpt-5.4-mini")
+    rl.reset_limiter_for_tests(rl.RateLimiter(llm_hourly_limit=5, llm_daily_limit=12, llm_global_daily_limit=30))
+    outcome = ui.run_method(sample_report_file, "C", mock=True, out_dir=tmp_path / "ui_runs")
+
+    # Standard user sees restricted model options, quota caption, and no raw host paths.
+    at_std = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
+    at_std.session_state["auth_user"] = SimpleNamespace(username="evaluator1", role="standard")
+    at_std.session_state["outcome"] = outcome
+    at_std.run()
+    assert not at_std.exception
+    assert any("Live LLM quota:" in c.value and "5/5" in c.value and "12/12" in c.value for c in at_std.sidebar.caption)
+    model_box = next(s for s in at_std.sidebar.selectbox if s.label == "Model")
+    assert list(model_box.options) == ["deepseek-flash", "gpt-5.4-mini"]
+    assert not any(str(outcome.audit_path) in c.value for c in at_std.code)
+    assert not any(str(outcome.stix_path) in c.value for c in at_std.code)
+
+    # Admin user sees full model list and no quota cap caption.
+    at_adm = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
+    at_adm.session_state["auth_user"] = SimpleNamespace(username="owner", role="admin")
+    at_adm.session_state["outcome"] = outcome
+    at_adm.run()
+    assert not at_adm.exception
+    assert not any("Live LLM quota:" in c.value for c in at_adm.sidebar.caption)
+    adm_model_box = next(s for s in at_adm.sidebar.selectbox if s.label == "Model")
+    assert list(adm_model_box.options) == list(ui.MODEL_CHOICES)
+
+
+def test_app_pre_llm_rejections_and_mock_do_not_deduct_quota(sample_report_file, tmp_path, test_warninglists, monkeypatch):
+    from types import SimpleNamespace
+
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+    good_report = dev_dir / "good.json"
+    good_report.write_text(json.dumps(SAMPLE_REPORT), encoding="utf-8")
+    bad_report = dev_dir / "bad.json"
+    bad_report.write_text("{not valid json", encoding="utf-8")
+
+    monkeypatch.setattr(ui, "list_dev_reports", lambda *a, **k: [good_report, bad_report])
+    monkeypatch.setattr(ui, "resolve_dev_report", lambda name, *a, **k: dev_dir / name)
+    monkeypatch.setattr(ui, "load_eval_index", lambda *a, **k: ui.EvalIndex())
+    monkeypatch.setattr(ui, "SESSION_RUNS_ROOT", tmp_path / "sessions")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-1234567890abcdef")
+
+    limiter = rl.reset_limiter_for_tests(
+        rl.RateLimiter(llm_hourly_limit=5, llm_daily_limit=10, llm_global_daily_limit=20, max_concurrent_runs=1)
+    )
+
+    # 1. Mock run deducts 0 credits.
+    at = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=60)
+    at.session_state["auth_user"] = SimpleNamespace(username="eval1", role="standard")
+    at.run()
+    next(b for b in at.button if b.label == "Run analysis").click().run()
+    assert not at.exception
+    assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
+
+    # 2. Live run on invalid JSON deducts 0 credits.
+    mock_toggle = next(t for t in at.sidebar.toggle if "Mock LLM" in t.label)
+    mock_toggle.set_value(False).run()
+    report_select = next(s for s in at.selectbox if "Development report" in s.label)
+    report_select.set_value("bad.json").run()
+    next(b for b in at.button if b.label == "Run analysis").click().run()
+    assert not at.exception
+    assert any("not valid JSON" in e.value for e in at.error)
+    assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
+
+    # 3. Live run when concurrency slot is full fails fast and deducts 0 credits.
+    report_select = next(s for s in at.selectbox if "Development report" in s.label)
+    report_select.set_value("good.json").run()
+    with limiter.concurrency_slot():
+        next(b for b in at.button if b.label == "Run analysis").click().run()
+    assert not at.exception
+    assert any("Server busy" in e.value for e in at.error)
+    assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
+
+    # 4. Held-out report rejection deducts 0 credits.
+    monkeypatch.setattr(ui, "load_eval_index", lambda *a, **k: ui.EvalIndex(hashes=frozenset({SAMPLE_SHA})))
+    next(b for b in at.button if b.label == "Run analysis").click().run()
+    assert not at.exception
+    assert any("held-out" in e.value.lower() for e in at.error)
+    assert limiter.get_quota_status("eval1", "standard").hourly_used == 0
+
+    # 5. Live Method C and live Compare A/B/C each deduct exactly 1 credit and update sidebar caption.
+    monkeypatch.setattr(ui, "load_eval_index", lambda *a, **k: ui.EvalIndex())
+    stub_outcome = ui.run_method(good_report, "C", mock=True, out_dir=tmp_path / "stub_out")
+    monkeypatch.setattr(ui, "run_method", lambda *a, **k: stub_outcome)
+    next(b for b in at.button if b.label == "Run analysis").click().run()
+    assert not at.exception
+    assert limiter.get_quota_status("eval1", "standard").hourly_used == 1
+    assert any("4/5" in c.value and "9/10" in c.value for c in at.sidebar.caption)
+
+    next(b for b in at.button if b.label == "Run A, B and C").click().run()
+    assert not at.exception
+    assert limiter.get_quota_status("eval1", "standard").hourly_used == 2
+    assert any("3/5" in c.value and "8/10" in c.value for c in at.sidebar.caption)

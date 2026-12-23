@@ -11,9 +11,9 @@
 # Every text colour below meets WCAG AA (4.5:1) on the background.
 
 [server]
-# Same limit as the pipeline's input guard (ioculus.parser.MAX_REPORT_MB = 200).
-maxUploadSize = 200
-maxMessageSize = 200
+# Aligned with ioculus.ui_helpers.UI_MAX_UPLOAD_MB (25 MB), well under Cloudflare Free's 100 MB cap.
+maxUploadSize = 25
+maxMessageSize = 25
 enableXsrfProtection = true
 # Serves ./static (only the self-hosted fonts) so the UI makes no third-party requests.
 enableStaticServing = true
