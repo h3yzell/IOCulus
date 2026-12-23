@@ -11,7 +11,7 @@ python -m pytest -q
 # Lint, typecheck, and syntax check
 ruff check .
 mypy ioculus
-python -m compileall -q ioculus scripts app.py
+python -m compileall -q ioculus scripts app.py login_view.py
 ```
 
 ## Boundaries & Invariants
