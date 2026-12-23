@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StrictInt, ValidationError
 
 from .context import CandidateContext, build_context, format_context_for_prompt
 from .models import Evidence, ExtractionResult, Label, Prediction
@@ -48,11 +48,12 @@ DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_REASONING_MAX_TOKENS = 2048
-DEFAULT_BATCH_MAX_TOKENS = 4096
+DEFAULT_BATCH_MAX_TOKENS = 8192
 DEFAULT_MAX_WORKERS = 6
 DEFAULT_BATCH_SIZE = 8
 DEFAULT_COLAB_BATCH_SIZE = 4
 DEFAULT_MAX_RETRIES = 3
+DEFAULT_MAX_RETRIES_CAP = 10
 DEFAULT_RETRY_BASE_SECONDS = 0.5
 DEFAULT_RETRY_MAX_SECONDS = 8.0
 DEFAULT_JSON_RETRIES = 1
@@ -220,7 +221,7 @@ class _LlmOutput(BaseModel):
 
 class _LlmBatchItem(_LlmOutput):
     """Single item in a batched LLM response."""
-    id: int
+    id: StrictInt
 
 
 class _LlmBatchOutput(BaseModel):
@@ -342,12 +343,18 @@ def _make_cache_key(
     temperature: float,
     ctx: CandidateContext,
 ) -> str:
+    clean_model = model.strip()
+    provider = detect_provider(clean_model)
+    cfg = _OPENAI_COMPAT_PROVIDERS.get(provider)
+    endpoint = os.environ.get(cfg["env_url"], "").strip() if cfg else ""
+    temp_norm = round(temperature, 4) + 0.0
     formatted_ctx = format_context_for_prompt(ctx)
     raw = "\x1f".join(
         (
-            model,
+            clean_model,
+            endpoint,
             prompt_version,
-            f"{round(temperature, 4):.4f}",
+            f"{temp_norm:.4f}",
             ctx.candidate.type,
             ctx.candidate.value,
             formatted_ctx,
@@ -519,7 +526,12 @@ def _post_json_with_retries(
     """POST JSON payload with bounded exponential backoff, `Retry-After`, and 400 temp fallback."""
     session = _get_http_session()
     retries = (
-        _env_int("IOCULUS_LLM_MAX_RETRIES", DEFAULT_MAX_RETRIES, minimum=0)
+        _env_int(
+            "IOCULUS_LLM_MAX_RETRIES",
+            DEFAULT_MAX_RETRIES,
+            minimum=0,
+            maximum=DEFAULT_MAX_RETRIES_CAP,
+        )
         if max_retries is None
         else max(0, max_retries)
     )
@@ -685,10 +697,12 @@ def call_openai_compatible(
         req_timeout,
         allow_temp_retry=True,
     )
-    if resp.status_code != 200:
-        raise RuntimeError(f"{cfg['label']} API HTTP {resp.status_code}: {resp.text[:300]}")
-
-    data = resp.json()
+    try:
+        if resp.status_code != 200:
+            raise RuntimeError(f"{cfg['label']} API HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+    finally:
+        _safe_close_response(resp)
     usage = data.get("usage") or {}
     timings = data.get("timings") or {}
     in_tok = usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None else timings.get("prompt_n")
@@ -770,10 +784,12 @@ def call_gemini(
         timeout=45,
         allow_temp_retry=False,
     )
-    if resp.status_code != 200:
-        raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
-
-    data = resp.json()
+    try:
+        if resp.status_code != 200:
+            raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+    finally:
+        _safe_close_response(resp)
     meta = data.get("usageMetadata") or {}
     in_tok = meta.get("promptTokenCount")
     out_tok = meta.get("candidatesTokenCount")
@@ -839,10 +855,12 @@ def call_claude_haiku(
         timeout=45,
         allow_temp_retry=True,
     )
-    if resp.status_code != 200:
-        raise RuntimeError(f"Anthropic API HTTP {resp.status_code}: {resp.text[:300]}")
-
-    data = resp.json()
+    try:
+        if resp.status_code != 200:
+            raise RuntimeError(f"Anthropic API HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+    finally:
+        _safe_close_response(resp)
     usage = data.get("usage") or {}
     in_tok = usage.get("input_tokens")
     out_tok = usage.get("output_tokens")
@@ -952,16 +970,26 @@ def parse_llm_response(raw_text: str) -> _LlmOutput:
 
 
 def parse_llm_batch_response(raw_text: str) -> dict[int, _LlmOutput]:
-    """Extract and validate batched `{"results": [...]}` JSON keyed by integer `id`."""
+    """Extract and validate batched `{"results": [...]}` JSON keyed by integer `id`.
+
+    Duplicate IDs are excluded so callers fall back to single-candidate classification
+    for ambiguous entries.
+    """
     parsed = _LlmBatchOutput.model_validate(_extract_json_object(raw_text))
     by_id: dict[int, _LlmOutput] = {}
+    duplicate_ids: set[int] = set()
     for item in parsed.results:
-        if item.id not in by_id:
-            by_id[item.id] = _LlmOutput(
-                label=item.label,
-                rationale=item.rationale,
-                evidence=item.evidence,
-            )
+        if item.id in duplicate_ids:
+            continue
+        if item.id in by_id:
+            by_id.pop(item.id, None)
+            duplicate_ids.add(item.id)
+            continue
+        by_id[item.id] = _LlmOutput(
+            label=item.label,
+            rationale=item.rationale,
+            evidence=item.evidence,
+        )
     return by_id
 
 
@@ -1095,6 +1123,7 @@ def classify_candidate(
 
     json_attempts = 1 if mock else 1 + DEFAULT_JSON_RETRIES
     total_usage: UsageRecord | None = None
+    missing_latency = False
     t0 = time.perf_counter()
 
     for attempt in range(json_attempts):
@@ -1102,15 +1131,25 @@ def classify_candidate(
         attempt_usage_merged = False
         try:
             raw_reply = active_caller(SYSTEM_PROMPT, user_prompt, chosen_model, temperature)
-            total_usage = _merge_usage(total_usage, get_last_usage())
+            attempt_usage = get_last_usage()
+            if attempt_usage is None or attempt_usage.latency_seconds is None:
+                missing_latency = True
+            total_usage = _merge_usage(total_usage, attempt_usage)
             attempt_usage_merged = True
             parsed = parse_llm_response(raw_reply)
         except (ValueError, ValidationError) as err:
             if not attempt_usage_merged:
-                total_usage = _merge_usage(total_usage, get_last_usage())
+                attempt_usage = get_last_usage()
+                if attempt_usage is None or attempt_usage.latency_seconds is None:
+                    missing_latency = True
+                total_usage = _merge_usage(total_usage, attempt_usage)
             if attempt + 1 < json_attempts:
                 continue
-            latency = _resolve_latency(total_usage, t0)
+            latency = (
+                round(time.perf_counter() - t0, 4)
+                if missing_latency
+                else _resolve_latency(total_usage, t0)
+            )
             return _build_error_prediction(
                 ctx,
                 err,
@@ -1121,8 +1160,15 @@ def classify_candidate(
             )
         except (RuntimeError, requests.RequestException) as err:
             if not attempt_usage_merged:
-                total_usage = _merge_usage(total_usage, get_last_usage())
-            latency = _resolve_latency(total_usage, t0)
+                attempt_usage = get_last_usage()
+                if attempt_usage is None or attempt_usage.latency_seconds is None:
+                    missing_latency = True
+                total_usage = _merge_usage(total_usage, attempt_usage)
+            latency = (
+                round(time.perf_counter() - t0, 4)
+                if missing_latency
+                else _resolve_latency(total_usage, t0)
+            )
             return _build_error_prediction(
                 ctx,
                 err,
@@ -1132,10 +1178,12 @@ def classify_candidate(
                 latency_seconds=latency,
             )
 
-        if cache_key is not None:
-            _RESPONSE_CACHE.put(cache_key, parsed)
-        latency = _resolve_latency(total_usage, t0)
-        return _build_prediction_from_output(
+        latency = (
+            round(time.perf_counter() - t0, 4)
+            if missing_latency
+            else _resolve_latency(total_usage, t0)
+        )
+        pred = _build_prediction_from_output(
             ctx,
             parsed,
             model=chosen_model,
@@ -1147,6 +1195,9 @@ def classify_candidate(
             report=report,
             candidate_map=candidate_map,
         )
+        if cache_key is not None and (report is None or pred.verified is True):
+            _RESPONSE_CACHE.put(cache_key, parsed)
+        return pred
 
     # Unreachable because the loop always returns on the final attempt.
     return _build_error_prediction(
@@ -1191,6 +1242,21 @@ def _classify_batch(
         max(DEFAULT_REASONING_MAX_TOKENS, 512 * len(contexts)),
     )
 
+    def _add_usage_to_pred(
+        pred: Prediction,
+        in_tok: int | None,
+        out_tok: int | None,
+        cached_tok: int | None,
+    ) -> Prediction:
+        updates: dict[str, Any] = {}
+        if in_tok is not None:
+            updates["input_tokens"] = (pred.input_tokens or 0) + in_tok
+        if out_tok is not None:
+            updates["output_tokens"] = (pred.output_tokens or 0) + out_tok
+        if cached_tok is not None:
+            updates["cached_input_tokens"] = (pred.cached_input_tokens or 0) + cached_tok
+        return pred.model_copy(update=updates) if updates else pred
+
     clear_last_usage()
     t0 = time.perf_counter()
     try:
@@ -1206,54 +1272,13 @@ def _classify_batch(
                 temperature,
                 max_tokens=batch_max_tokens,
             )
-    except (RuntimeError, requests.RequestException) as err:
+    except requests.exceptions.JSONDecodeError:
         usage = get_last_usage()
-        latency = _resolve_latency(usage, t0)
+        in_s = _split_token_count(usage.input_tokens if usage else None, len(contexts))
+        out_s = _split_token_count(usage.output_tokens if usage else None, len(contexts))
+        cached_s = _split_token_count(usage.cached_input_tokens if usage else None, len(contexts))
         return [
-            _build_error_prediction(
-                ctx,
-                err,
-                model=model,
-                prompt_version=BATCH_PROMPT_VERSION,
-                usage=None,
-                latency_seconds=latency,
-            )
-            for ctx in contexts
-        ]
-
-    usage = get_last_usage()
-    latency = _resolve_latency(usage, t0)
-    try:
-        parsed_map = parse_llm_batch_response(raw_reply)
-    except (ValueError, ValidationError):
-        return [
-            classify_candidate(
-                ctx,
-                report=report,
-                candidate_map=candidate_map,
-                model=model,
-                temperature=temperature,
-                caller=caller,
-                mock=mock,
-                use_cache=cache_on,
-            )
-            for ctx in contexts
-        ]
-
-    matched_indices = [i for i in range(len(contexts)) if i in parsed_map]
-    in_splits = _split_token_count(usage.input_tokens if usage else None, len(matched_indices))
-    out_splits = _split_token_count(usage.output_tokens if usage else None, len(matched_indices))
-    cached_splits = _split_token_count(
-        usage.cached_input_tokens if usage else None,
-        len(matched_indices),
-    )
-    split_pos = {idx: pos for pos, idx in enumerate(matched_indices)}
-
-    results: list[Prediction] = []
-    for idx, ctx in enumerate(contexts):
-        parsed = parsed_map.get(idx)
-        if parsed is None:
-            results.append(
+            _add_usage_to_pred(
                 classify_candidate(
                     ctx,
                     report=report,
@@ -1263,26 +1288,119 @@ def _classify_batch(
                     caller=caller,
                     mock=mock,
                     use_cache=cache_on,
-                )
+                ),
+                in_s[i],
+                out_s[i],
+                cached_s[i],
             )
-            continue
-        if cache_on:
-            _RESPONSE_CACHE.put(_make_cache_key(model, PROMPT_VERSION, temperature, ctx), parsed)
-        pos = split_pos[idx]
-        results.append(
-            _build_prediction_from_output(
+            for i, ctx in enumerate(contexts)
+        ]
+    except (RuntimeError, requests.RequestException) as err:
+        usage = get_last_usage()
+        latency = _resolve_latency(usage, t0)
+        in_s = _split_token_count(usage.input_tokens if usage else None, len(contexts))
+        out_s = _split_token_count(usage.output_tokens if usage else None, len(contexts))
+        cached_s = _split_token_count(usage.cached_input_tokens if usage else None, len(contexts))
+        return [
+            _build_error_prediction(
                 ctx,
-                parsed,
+                err,
                 model=model,
                 prompt_version=BATCH_PROMPT_VERSION,
-                input_tokens=in_splits[pos],
-                output_tokens=out_splits[pos],
-                cached_input_tokens=cached_splits[pos],
+                usage=(
+                    UsageRecord(
+                        input_tokens=in_s[i],
+                        output_tokens=out_s[i],
+                        cached_input_tokens=cached_s[i],
+                        latency_seconds=latency,
+                    )
+                    if usage is not None
+                    else None
+                ),
                 latency_seconds=latency,
+            )
+            for i, ctx in enumerate(contexts)
+        ]
+
+    usage = get_last_usage()
+    latency = _resolve_latency(usage, t0)
+    try:
+        parsed_map = parse_llm_batch_response(raw_reply)
+    except (ValueError, ValidationError):
+        in_s = _split_token_count(usage.input_tokens if usage else None, len(contexts))
+        out_s = _split_token_count(usage.output_tokens if usage else None, len(contexts))
+        cached_s = _split_token_count(usage.cached_input_tokens if usage else None, len(contexts))
+        return [
+            _add_usage_to_pred(
+                classify_candidate(
+                    ctx,
+                    report=report,
+                    candidate_map=candidate_map,
+                    model=model,
+                    temperature=temperature,
+                    caller=caller,
+                    mock=mock,
+                    use_cache=cache_on,
+                ),
+                in_s[i],
+                out_s[i],
+                cached_s[i],
+            )
+            for i, ctx in enumerate(contexts)
+        ]
+
+    matched_indices = [i for i in range(len(contexts)) if i in parsed_map]
+    split_count = len(matched_indices) if matched_indices else len(contexts)
+    in_splits = _split_token_count(usage.input_tokens if usage else None, split_count)
+    out_splits = _split_token_count(usage.output_tokens if usage else None, split_count)
+    cached_splits = _split_token_count(
+        usage.cached_input_tokens if usage else None,
+        split_count,
+    )
+    split_pos = {idx: pos for pos, idx in enumerate(matched_indices)}
+
+    results: list[Prediction] = []
+    for idx, ctx in enumerate(contexts):
+        parsed = parsed_map.get(idx)
+        if parsed is None:
+            fb_pred = classify_candidate(
+                ctx,
                 report=report,
                 candidate_map=candidate_map,
+                model=model,
+                temperature=temperature,
+                caller=caller,
+                mock=mock,
+                use_cache=cache_on,
             )
+            if not matched_indices:
+                fb_pred = _add_usage_to_pred(
+                    fb_pred,
+                    in_splits[idx],
+                    out_splits[idx],
+                    cached_splits[idx],
+                )
+            results.append(fb_pred)
+            continue
+        pos = split_pos[idx]
+        pred = _build_prediction_from_output(
+            ctx,
+            parsed,
+            model=model,
+            prompt_version=BATCH_PROMPT_VERSION,
+            input_tokens=in_splits[pos],
+            output_tokens=out_splits[pos],
+            cached_input_tokens=cached_splits[pos],
+            latency_seconds=latency,
+            report=report,
+            candidate_map=candidate_map,
         )
+        if cache_on and pred.verified is True:
+            _RESPONSE_CACHE.put(
+                _make_cache_key(model, BATCH_PROMPT_VERSION, temperature, ctx),
+                parsed,
+            )
+        results.append(pred)
     return results
 
 
@@ -1327,7 +1445,7 @@ def _resolve_batch_size(
         return 1
     env_raw = os.environ.get("IOCULUS_LLM_BATCH_SIZE", "").strip()
     if env_raw:
-        return _env_int("IOCULUS_LLM_BATCH_SIZE", DEFAULT_BATCH_SIZE, minimum=1, maximum=20)
+        return _env_int("IOCULUS_LLM_BATCH_SIZE", DEFAULT_BATCH_SIZE, minimum=1, maximum=16)
     if detect_provider(model) == "colab":
         return DEFAULT_COLAB_BATCH_SIZE
     return DEFAULT_BATCH_SIZE
@@ -1412,7 +1530,7 @@ def classify_report(
     for idx, ctx in enumerate(contexts):
         if cache_on:
             cached = _RESPONSE_CACHE.get(
-                _make_cache_key(chosen_model, PROMPT_VERSION, temperature, ctx)
+                _make_cache_key(chosen_model, effective_prompt_version, temperature, ctx)
             )
             if cached is not None:
                 cache_hits += 1

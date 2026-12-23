@@ -143,6 +143,8 @@ def test_classifier_errors_are_told_apart_from_verification_failures():
     ("classifier error: OpenAI API HTTP 401: invalid_api_key", "auth_or_config"),
     ("classifier error: GEMINI_API_KEY is not set.", "auth_or_config"),
     ("classifier error: invalid LLM JSON response: no JSON object", "parse"),
+    ("classifier error: invalid LLM JSON response: HTTP 429 quota exceeded api key", "parse"),
+    ("classifier error: OpenAI API HTTP 401: quota message in body", "auth_or_config"),
     ("classifier error: something unexpected happened", "other"),
 ])
 def test_classify_error_kind_buckets_notes(note, expected):

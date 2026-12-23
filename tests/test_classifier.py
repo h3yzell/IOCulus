@@ -7,6 +7,7 @@ from email.utils import format_datetime
 
 import pytest
 import requests
+from pydantic import ValidationError
 
 import ioculus.classifier as clf
 from ioculus.classifier import (
@@ -578,6 +579,13 @@ class _StubResp:
         self.closed = True
 
 
+def _batch_ok_resp(items, usage=None):
+    return _StubResp(200, {
+        "choices": [{"message": {"content": json.dumps({"results": items})}}],
+        **({"usage": usage} if usage is not None else {}),
+    })
+
+
 def _ok_openai_resp(content=None, usage=None):
     payload = content or (
         '{"label":"malicious","rationale":"C2 gate",'
@@ -855,8 +863,8 @@ def test_classify_report_batches_candidates_and_splits_usage(monkeypatch, tmp_pa
             }
             for i in range(6)
         ]
-        return _ok_openai_resp(
-            content='{"results": ' + __import__("json").dumps(results) + "}",
+        return _batch_ok_resp(
+            results,
             usage={"prompt_tokens": 605, "completion_tokens": 122, "prompt_cache_hit_tokens": 50},
         )
 
@@ -905,7 +913,7 @@ def test_classify_report_batch_partial_and_malformed_fallback(monkeypatch, tmp_p
                 }
                 for i in range(4)
             ]
-            return _ok_openai_resp(content=__import__("json").dumps({"results": items}))
+            return _batch_ok_resp(items)
         return _ok_openai_resp(
             content='{"label":"uncertain","rationale":"fallback","evidence":[{"path":"target.file.name","snippet":"qakbot.exe"}]}'
         )
@@ -968,8 +976,8 @@ def test_response_cache_hits_on_repeat_runs_never_caches_errors_and_still_verifi
             }
             for i in range(6)
         ]
-        return _ok_openai_resp(
-            content=__import__("json").dumps({"results": results}),
+        return _batch_ok_resp(
+            results,
             usage={"prompt_tokens": 300, "completion_tokens": 60},
         )
 
@@ -990,15 +998,33 @@ def test_response_cache_hits_on_repeat_runs_never_caches_errors_and_still_verifi
     tampered_report = json.loads(json.dumps(SAMPLE_REPORT))
     tampered_report["target"]["file"]["name"] = "different.exe"
     orig_ctx = build_context(SAMPLE_REPORT, res.candidates[0], "sample.json")
+    # Seed v1 single-candidate cache entry to confirm strict prompt-version isolation and verifier execution.
+    single_call_count = {"n": 0}
+
+    def fake_single_post(self, url, headers=None, json=None, timeout=None):
+        single_call_count["n"] += 1
+        return _ok_openai_resp(
+            content='{"label":"malicious","rationale":"single cached","evidence":[{"path":"target.file.name","snippet":"qakbot.exe"}]}',
+            usage={"prompt_tokens": 50, "completion_tokens": 10},
+        )
+
+    monkeypatch.setattr(requests.Session, "post", fake_single_post)
+    seeded = classify_candidate(orig_ctx, report=SAMPLE_REPORT, model="deepseek-flash")
+    assert single_call_count["n"] == 1
+    assert seeded.verified is True and seeded.prompt_version == PROMPT_VERSION
+
     tampered_pred = classify_candidate(
         orig_ctx,
         report=tampered_report,
         candidate_map={(c.type, c.value): c for c in res.candidates},
         model="deepseek-flash",
     )
-    assert post_count["n"] == 1
+    assert single_call_count["n"] == 1
     assert tampered_pred.verified is False and tampered_pred.label == "uncertain"
     assert tampered_pred.input_tokens == 0 and tampered_pred.latency_seconds == 0.0
+
+    # Restore batch stub for bypass assertions below.
+    monkeypatch.setattr(requests.Session, "post", fake_post_ok)
 
     # Bypass via use_cache=False and IOCULUS_LLM_CACHE=0.
     classify_report(SAMPLE_REPORT, extraction=res, model="deepseek-flash", log_run=False, use_cache=False)
@@ -1024,5 +1050,46 @@ def test_response_cache_hits_on_repeat_runs_never_caches_errors_and_still_verifi
     recovered = classify_report(SAMPLE_REPORT, extraction=res, model="deepseek-flash", log_run=False)
     assert err_calls["n"] == 2
     assert all(p.verified is True and p.label == "malicious" for p in recovered)
+
+
+def test_review_fixes_strict_batch_ids_and_no_cache_for_unverified(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-review")
+    monkeypatch.setenv("IOCULUS_LLM_CACHE", "1")
+
+    # StrictInt rejects bool IDs; duplicate IDs are excluded so callers fall back.
+    raw_dups = json.dumps({
+        "results": [
+            {"id": 0, "label": "malicious", "rationale": "a", "evidence": []},
+            {"id": 0, "label": "benign", "rationale": "b", "evidence": []},
+            {"id": 1, "label": "uncertain", "rationale": "ok", "evidence": []},
+        ]
+    })
+    assert set(clf.parse_llm_batch_response(raw_dups).keys()) == {1}
+
+    raw_bool = json.dumps({
+        "results": [
+            {"id": True, "label": "malicious", "rationale": "bad", "evidence": []},
+        ]
+    })
+    with pytest.raises(ValidationError):
+        clf.parse_llm_batch_response(raw_bool)
+
+    # Verifier-downgraded (hallucinated) predictions are not pinned in cache.
+    res = extract(SAMPLE_REPORT, "sample.json")
+    ctx = build_context(SAMPLE_REPORT, res.candidates[0], "sample.json")
+    calls = {"n": 0}
+
+    def fake_post_hallucinated(self, url, headers=None, json=None, timeout=None):
+        calls["n"] += 1
+        return _ok_openai_resp(
+            content='{"label":"malicious","rationale":"hallucinated","evidence":[{"path":"nope.path","snippet":"x"}]}'
+        )
+
+    monkeypatch.setattr(requests.Session, "post", fake_post_hallucinated)
+    p1 = classify_candidate(ctx, report=SAMPLE_REPORT, model="deepseek-flash")
+    p2 = classify_candidate(ctx, report=SAMPLE_REPORT, model="deepseek-flash")
+    assert p1.verified is False and p2.verified is False
+    assert calls["n"] == 2
 
 

@@ -149,22 +149,34 @@ _ERROR_CATEGORY_LABELS = {
 def classify_error_kind(note: str) -> str:
     """Bucket a `classifier error: ...` note into a fixed display category."""
     low = (note or "").lower()
-    if re.search(r"\bhttp\s+429\b", low) or "rate limit" in low or "too many requests" in low or "quota" in low:
+    # Check parse errors first so untrusted LLM text cannot spoof HTTP/auth categories.
+    if (
+        low.startswith("classifier error: invalid llm json")
+        or "invalid llm json" in low
+        or "did not contain a json object" in low
+        or "validationerror" in low
+        or "jsondecodeerror" in low
+    ):
+        return "parse"
+    # Check explicit HTTP status codes before generic body-text keywords.
+    if re.search(r"\bhttp\s+429\b", low):
+        return "rate_limit"
+    if re.search(r"\bhttp\s+40[13]\b", low):
+        return "auth_or_config"
+    if re.search(r"\bhttp\s+(?:408|500|502|503|504|529)\b", low):
+        return "server_or_network"
+    if "rate limit" in low or "too many requests" in low or "quota" in low:
         return "rate_limit"
     if (
-        re.search(r"\bhttp\s+40[13]\b", low)
-        or "api key" in low
+        "api key" in low
         or "is not set" in low
         or "unauthorized" in low
         or "forbidden" in low
         or "invalid_api_key" in low
     ):
         return "auth_or_config"
-    if "invalid llm json" in low or "did not contain a json object" in low or "validationerror" in low or "jsondecodeerror" in low:
-        return "parse"
     if (
-        re.search(r"\bhttp\s+(?:408|500|502|503|504|529)\b", low)
-        or "request timeout" in low
+        "request timeout" in low
         or "network error" in low
         or "connectionerror" in low
         or "sslerror" in low
