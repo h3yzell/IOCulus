@@ -1,10 +1,13 @@
 """Unit tests for the LLM classifier (Method C: DeepSeek and Claude Haiku)."""
 import json
+import threading
+import time
 
 import requests
 
 from ioculus.classifier import (
     PROMPT_VERSION,
+    _set_last_usage,
     call_deepseek,
     call_llm,
     check_provider_key,
@@ -186,14 +189,14 @@ def test_call_deepseek_sends_json_mode_payload(monkeypatch):
                 ]
             }
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(self, url, headers=None, json=None, timeout=None):
         captured["url"] = url
         captured["headers"] = headers
         captured["payload"] = json
         return DummyResp()
 
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-deepseek-key")
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(requests.Session, "post", fake_post)
 
     reply = call_deepseek("SYS", "USER", model="deepseek-chat", temperature=0.0)
     assert '"label":"malicious"' in reply
@@ -233,7 +236,7 @@ def test_call_llm_routes_openai_and_gemini(monkeypatch):
         def json(self):
             return self._body
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(self, url, headers=None, json=None, timeout=None):
         calls.append({"url": url, "headers": headers, "payload": json})
         if "generativelanguage.googleapis.com" in url:
             return DummyResp({
@@ -249,7 +252,7 @@ def test_call_llm_routes_openai_and_gemini(monkeypatch):
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
     monkeypatch.setenv("GEMINI_API_KEY", "gm-key")
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(requests.Session, "post", fake_post)
 
     openai_reply = call_llm("SYS", "USER", model="gpt-4o-mini", temperature=0.0)
     gemini_reply = call_llm("SYS", "USER", model="gemini-2.5-flash", temperature=0.0)
@@ -277,14 +280,14 @@ def test_call_llm_openrouter_prefix_and_reasoning_model(monkeypatch):
                 ]
             }
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(self, url, headers=None, json=None, timeout=None):
         calls.append({"url": url, "headers": headers, "payload": json})
         return DummyResp()
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
     monkeypatch.setenv("OPENAI_API_URL", "")
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(requests.Session, "post", fake_post)
 
     call_llm("SYS", "USER", model="openrouter:meta-llama/llama-3.3-70b-instruct", temperature=0.0)
     call_llm("SYS", "USER", model="o3-mini", temperature=0.0)
@@ -325,7 +328,7 @@ def test_call_llm_colab_qwen_routing(monkeypatch, tmp_path):
                 ]
             }
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(self, url, headers=None, json=None, timeout=None):
         captured["url"] = url
         captured["headers"] = headers
         captured["payload"] = json
@@ -333,7 +336,7 @@ def test_call_llm_colab_qwen_routing(monkeypatch, tmp_path):
         return DummyResp()
 
     monkeypatch.setenv("COLAB_API_URL", "https://demo.trycloudflare.com/v1/chat/completions")
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(requests.Session, "post", fake_post)
 
     assert check_provider_key("qwen4-35b-a3b") == ("colab", "COLAB_API_URL", True)
     reply = call_llm("SYS", "USER", model="colab:qwen4-35b-a3b", temperature=0.0)
@@ -363,7 +366,7 @@ def test_classify_candidate_captures_usage_and_handles_gpt5_temperature_fallback
         def json(self):
             return self._payload
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(self, url, headers=None, json=None, timeout=None):
         calls.append(dict(json))
         if len(calls) == 1:
             return DummyResp(
@@ -391,7 +394,7 @@ def test_classify_candidate_captures_usage_and_handles_gpt5_temperature_fallback
             },
         )
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(requests.Session, "post", fake_post)
 
     res = extract(SAMPLE_REPORT, "sample.json")
     cand_map = {(c.type, c.value): c for c in res.candidates}
@@ -408,5 +411,141 @@ def test_classify_candidate_captures_usage_and_handles_gpt5_temperature_fallback
     assert "max_completion_tokens" in calls[0]
     assert "temperature" in calls[0]
     assert "temperature" not in calls[1]
+
+
+def test_classify_report_runs_concurrently_preserves_order_and_isolates_usage():
+    res = extract(SAMPLE_REPORT, "sample.json")
+    expected_order = [(c.type, c.value) for c in res.candidates]
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2.0)
+    entered = 0
+    active = 0
+    peak_active = 0
+
+    def slow_caller(sys_p, usr_p, model, temp):
+        nonlocal entered, active, peak_active
+        with lock:
+            entered += 1
+            call_id = entered
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            if call_id <= 2:
+                barrier.wait()
+            _set_last_usage(input_tokens=call_id, output_tokens=10, latency_seconds=0.01)
+            return json.dumps({
+                "label": "uncertain",
+                "rationale": f"id={call_id}",
+                "evidence": [{"path": "target.file.name", "snippet": "qakbot.exe"}],
+            })
+        finally:
+            with lock:
+                active -= 1
+
+    preds = classify_report(
+        SAMPLE_REPORT,
+        extraction=res,
+        report_file="sample.json",
+        model="deepseek-flash",
+        caller=slow_caller,
+        log_run=False,
+        max_workers=4,
+    )
+    assert [(p.type, p.value) for p in preds] == expected_order
+    assert peak_active >= 2
+    assert len({p.input_tokens for p in preds}) == len(preds)
+    assert all(p.verified is True for p in preds)
+    assert all(p.reason == f"id={p.input_tokens}" for p in preds)
+
+
+def test_classify_report_sequential_defaults_and_empty_candidates():
+    res = extract(SAMPLE_REPORT, "sample.json")
+    empty = res.model_copy(update={"candidates": []})
+    assert classify_report(SAMPLE_REPORT, extraction=empty, log_run=False) == []
+
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+
+    def tracking_caller(sys_p, usr_p, model, temp):
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            time.sleep(0.01)
+            return json.dumps({
+                "label": "uncertain",
+                "rationale": "seq",
+                "evidence": [{"path": "target.file.name", "snippet": "qakbot.exe"}],
+            })
+        finally:
+            with lock:
+                active -= 1
+
+    for model, mw in (("qwen4-35b-a3b", None), ("deepseek-flash", 0)):
+        peak_active = 0
+        preds = classify_report(
+            SAMPLE_REPORT,
+            extraction=res,
+            model=model,
+            caller=tracking_caller,
+            log_run=False,
+            max_workers=mw,
+        )
+        assert len(preds) == len(res.candidates)
+        assert peak_active == 1
+
+
+def test_classify_report_reuses_and_closes_worker_sessions(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-pool")
+    seen_sessions: set[int] = set()
+    closed_sessions: list[int] = []
+    lock = threading.Lock()
+    real_close = requests.Session.close
+
+    class DummyResp:
+        status_code = 200
+        text = "ok"
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"label":"uncertain","rationale":"check",'
+                                '"evidence":[{"path":"target.file.name","snippet":"qakbot.exe"}]}'
+                            )
+                        }
+                    }
+                ]
+            }
+
+    def fake_post(self, url, headers=None, json=None, timeout=None):
+        with lock:
+            seen_sessions.add(id(self))
+        time.sleep(0.02)
+        return DummyResp()
+
+    def tracking_close(self):
+        with lock:
+            closed_sessions.append(id(self))
+        real_close(self)
+
+    monkeypatch.setattr(requests.Session, "post", fake_post)
+    monkeypatch.setattr(requests.Session, "close", tracking_close)
+
+    preds = classify_report(
+        SAMPLE_REPORT,
+        report_file="sample.json",
+        model="deepseek-flash",
+        log_run=False,
+        max_workers=2,
+    )
+    assert len(preds) == 6
+    assert 1 <= len(seen_sessions) <= 2
+    assert set(seen_sessions).issubset(closed_sessions)
+    assert all(p.verified is True for p in preds)
 
 

@@ -22,6 +22,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,6 +42,7 @@ DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 512
 DEFAULT_REASONING_MAX_TOKENS = 2048
+DEFAULT_MAX_WORKERS = 6
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -164,6 +167,17 @@ class UsageRecord:
 
 
 _LAST_USAGE = threading.local()
+_HTTP_LOCAL = threading.local()
+_DOTENV_LOCK = threading.Lock()
+
+
+def _get_http_session() -> requests.Session:
+    """Return a thread-local `requests.Session` for HTTP keep-alive reuse."""
+    session = getattr(_HTTP_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _HTTP_LOCAL.session = session
+    return session
 
 
 def clear_last_usage() -> None:
@@ -192,17 +206,18 @@ def _set_last_usage(
 
 def load_dotenv(dotenv_path: Path = Path(".env")) -> None:
     """Load key=value pairs from `.env` into `os.environ` if not already set."""
-    if not dotenv_path.is_file():
-        return
-    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip().strip("'").strip('"')
-        if k and k not in os.environ:
-            os.environ[k] = v
+    with _DOTENV_LOCK:
+        if not dotenv_path.is_file():
+            return
+        for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip("'").strip('"')
+            if k and k not in os.environ:
+                os.environ[k] = v
 
 
 _EXPLICIT_PROVIDER_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -238,11 +253,12 @@ def _post_json_with_temp_retry(
     timeout: int,
 ) -> tuple[requests.Response, float]:
     """POST JSON payload, retrying once without `temperature` if the API rejects it."""
+    session = _get_http_session()
     t0 = time.perf_counter()
-    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    resp = session.post(url, headers=headers, json=payload, timeout=timeout)
     if resp.status_code == 400 and "temperature" in payload and "temperature" in resp.text.lower():
         payload.pop("temperature", None)
-        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        resp = session.post(url, headers=headers, json=payload, timeout=timeout)
     return resp, round(time.perf_counter() - t0, 4)
 
 
@@ -427,8 +443,9 @@ def call_gemini(
             "responseMimeType": "application/json",
         },
     }
+    session = _get_http_session()
     t0 = time.perf_counter()
-    resp = requests.post(api_url, headers=headers, json=payload, timeout=45)
+    resp = session.post(api_url, headers=headers, json=payload, timeout=45)
     latency = round(time.perf_counter() - t0, 4)
     if resp.status_code != 200:
         raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
@@ -655,8 +672,15 @@ def classify_report(
     mock: bool = False,
     log_run: bool = True,
     log_path: Path = RUN_LOG_PATH,
+    max_workers: int | None = None,
 ) -> list[Prediction]:
-    """Classify and verify every candidate in `report`, logging run metadata."""
+    """Classify and verify every candidate in `report`, logging run metadata.
+
+    Cloud API calls run concurrently (up to `DEFAULT_MAX_WORKERS` threads, each
+    reusing a thread-local `requests.Session`) while preserving candidate order.
+    Mock mode and single-GPU `colab` models default to `1` worker unless
+    `max_workers` is passed explicitly.
+    """
     t0 = time.perf_counter()
     if extraction is None:
         extraction = extract(report, report_file)
@@ -664,10 +688,17 @@ def classify_report(
     chosen_model = _resolve_model(model, mock=mock)
     cand_map = {(c.type, c.value): c for c in extraction.candidates}
 
-    predictions: list[Prediction] = []
-    for cand in extraction.candidates:
+    if max_workers is not None:
+        workers = max(1, max_workers)
+    elif mock or detect_provider(chosen_model) == "colab":
+        workers = 1
+    else:
+        workers = DEFAULT_MAX_WORKERS
+    workers = min(workers, len(extraction.candidates)) if extraction.candidates else 1
+
+    def _classify_one(cand) -> Prediction:
         ctx = build_context(report, cand, extraction.report_file)
-        pred = classify_candidate(
+        return classify_candidate(
             ctx,
             report=report,
             candidate_map=cand_map,
@@ -676,7 +707,26 @@ def classify_report(
             caller=caller,
             mock=mock,
         )
-        predictions.append(pred)
+
+    if workers <= 1:
+        predictions = [_classify_one(cand) for cand in extraction.candidates]
+    else:
+        pool_sessions: list[requests.Session] = []
+        sessions_lock = threading.Lock()
+
+        def _init_worker() -> None:
+            session = requests.Session()
+            _HTTP_LOCAL.session = session
+            with sessions_lock:
+                pool_sessions.append(session)
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers, initializer=_init_worker) as executor:
+                predictions = list(executor.map(_classify_one, extraction.candidates))
+        finally:
+            for s in pool_sessions:
+                with suppress(Exception):
+                    s.close()
 
     elapsed = round(time.perf_counter() - t0, 3)
     if log_run:
