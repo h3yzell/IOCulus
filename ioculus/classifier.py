@@ -33,7 +33,7 @@ import requests
 from pydantic import BaseModel, Field, ValidationError
 
 from .context import CandidateContext, build_context, format_context_for_prompt
-from .models import Evidence, ExtractionResult, Label, Prediction
+from .models import Candidate, Evidence, ExtractionResult, Label, Prediction
 from .parser import extract, load_report
 from .verifier import verify_prediction
 
@@ -662,6 +662,49 @@ def log_run_metadata(record: dict[str, Any], log_path: Path = RUN_LOG_PATH) -> N
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _resolve_workers(
+    model: str,
+    mock: bool,
+    num_candidates: int,
+    max_workers: int | None,
+) -> int:
+    """Pick the thread count for classifying `num_candidates` items."""
+    if num_candidates <= 1:
+        return 1
+    if max_workers is not None:
+        return min(max(1, max_workers), num_candidates)
+    if mock or detect_provider(model) == "colab":
+        return 1
+    return min(DEFAULT_MAX_WORKERS, num_candidates)
+
+
+def _map_candidates_with_sessions(
+    classify_one: Callable[[Candidate], Prediction],
+    candidates: list[Candidate],
+    workers: int,
+) -> list[Prediction]:
+    """Run `classify_one` over `candidates`, reusing one session per worker thread."""
+    if workers <= 1:
+        return [classify_one(cand) for cand in candidates]
+
+    pool_sessions: list[requests.Session] = []
+    sessions_lock = threading.Lock()
+
+    def _init_worker() -> None:
+        session = requests.Session()
+        _HTTP_LOCAL.session = session
+        with sessions_lock:
+            pool_sessions.append(session)
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers, initializer=_init_worker) as executor:
+            return list(executor.map(classify_one, candidates))
+    finally:
+        for session in pool_sessions:
+            with suppress(Exception):
+                session.close()
+
+
 def classify_report(
     report: dict,
     extraction: ExtractionResult | None = None,
@@ -687,16 +730,9 @@ def classify_report(
 
     chosen_model = _resolve_model(model, mock=mock)
     cand_map = {(c.type, c.value): c for c in extraction.candidates}
+    workers = _resolve_workers(chosen_model, mock, len(extraction.candidates), max_workers)
 
-    if max_workers is not None:
-        workers = max(1, max_workers)
-    elif mock or detect_provider(chosen_model) == "colab":
-        workers = 1
-    else:
-        workers = DEFAULT_MAX_WORKERS
-    workers = min(workers, len(extraction.candidates)) if extraction.candidates else 1
-
-    def _classify_one(cand) -> Prediction:
+    def _classify_one(cand: Candidate) -> Prediction:
         ctx = build_context(report, cand, extraction.report_file)
         return classify_candidate(
             ctx,
@@ -708,25 +744,7 @@ def classify_report(
             mock=mock,
         )
 
-    if workers <= 1:
-        predictions = [_classify_one(cand) for cand in extraction.candidates]
-    else:
-        pool_sessions: list[requests.Session] = []
-        sessions_lock = threading.Lock()
-
-        def _init_worker() -> None:
-            session = requests.Session()
-            _HTTP_LOCAL.session = session
-            with sessions_lock:
-                pool_sessions.append(session)
-
-        try:
-            with ThreadPoolExecutor(max_workers=workers, initializer=_init_worker) as executor:
-                predictions = list(executor.map(_classify_one, extraction.candidates))
-        finally:
-            for s in pool_sessions:
-                with suppress(Exception):
-                    s.close()
+    predictions = _map_candidates_with_sessions(_classify_one, extraction.candidates, workers)
 
     elapsed = round(time.perf_counter() - t0, 3)
     if log_run:
