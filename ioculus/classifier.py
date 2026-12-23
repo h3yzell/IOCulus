@@ -23,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -167,6 +168,7 @@ class UsageRecord:
 
 _LAST_USAGE = threading.local()
 _HTTP_LOCAL = threading.local()
+_DOTENV_LOCK = threading.Lock()
 
 
 def _get_http_session() -> requests.Session:
@@ -204,17 +206,18 @@ def _set_last_usage(
 
 def load_dotenv(dotenv_path: Path = Path(".env")) -> None:
     """Load key=value pairs from `.env` into `os.environ` if not already set."""
-    if not dotenv_path.is_file():
-        return
-    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip().strip("'").strip('"')
-        if k and k not in os.environ:
-            os.environ[k] = v
+    with _DOTENV_LOCK:
+        if not dotenv_path.is_file():
+            return
+        for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip("'").strip('"')
+            if k and k not in os.environ:
+                os.environ[k] = v
 
 
 _EXPLICIT_PROVIDER_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -675,6 +678,8 @@ def classify_report(
 
     Cloud API calls run concurrently (up to `DEFAULT_MAX_WORKERS` threads, each
     reusing a thread-local `requests.Session`) while preserving candidate order.
+    Mock mode and single-GPU `colab` models default to `1` worker unless
+    `max_workers` is passed explicitly.
     """
     t0 = time.perf_counter()
     if extraction is None:
@@ -720,7 +725,8 @@ def classify_report(
                 predictions = list(executor.map(_classify_one, extraction.candidates))
         finally:
             for s in pool_sessions:
-                s.close()
+                with suppress(Exception):
+                    s.close()
 
     elapsed = round(time.perf_counter() - t0, 3)
     if log_run:

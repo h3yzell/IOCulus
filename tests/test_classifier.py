@@ -413,25 +413,29 @@ def test_classify_candidate_captures_usage_and_handles_gpt5_temperature_fallback
     assert "temperature" not in calls[1]
 
 
-def test_classify_report_runs_concurrently_preserves_order_and_isolates_usage(monkeypatch):
+def test_classify_report_runs_concurrently_preserves_order_and_isolates_usage():
     res = extract(SAMPLE_REPORT, "sample.json")
     expected_order = [(c.type, c.value) for c in res.candidates]
     lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2.0)
+    entered = 0
     active = 0
     peak_active = 0
 
     def slow_caller(sys_p, usr_p, model, temp):
-        nonlocal active, peak_active
+        nonlocal entered, active, peak_active
         with lock:
+            entered += 1
+            call_id = entered
             active += 1
             peak_active = max(peak_active, active)
         try:
-            time.sleep(0.05)
-            idx = len(usr_p)
-            _set_last_usage(input_tokens=idx, output_tokens=10, latency_seconds=0.05)
+            if call_id <= 2:
+                barrier.wait()
+            _set_last_usage(input_tokens=call_id, output_tokens=10, latency_seconds=0.01)
             return json.dumps({
                 "label": "uncertain",
-                "rationale": f"len={idx}",
+                "rationale": f"id={call_id}",
                 "evidence": [{"path": "target.file.name", "snippet": "qakbot.exe"}],
             })
         finally:
@@ -449,8 +453,48 @@ def test_classify_report_runs_concurrently_preserves_order_and_isolates_usage(mo
     )
     assert [(p.type, p.value) for p in preds] == expected_order
     assert peak_active >= 2
+    assert len({p.input_tokens for p in preds}) == len(preds)
     assert all(p.verified is True for p in preds)
-    assert all(p.reason == f"len={p.input_tokens}" for p in preds)
+    assert all(p.reason == f"id={p.input_tokens}" for p in preds)
+
+
+def test_classify_report_sequential_defaults_and_empty_candidates():
+    res = extract(SAMPLE_REPORT, "sample.json")
+    empty = res.model_copy(update={"candidates": []})
+    assert classify_report(SAMPLE_REPORT, extraction=empty, log_run=False) == []
+
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+
+    def tracking_caller(sys_p, usr_p, model, temp):
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            time.sleep(0.01)
+            return json.dumps({
+                "label": "uncertain",
+                "rationale": "seq",
+                "evidence": [{"path": "target.file.name", "snippet": "qakbot.exe"}],
+            })
+        finally:
+            with lock:
+                active -= 1
+
+    for model, mw in (("qwen4-35b-a3b", None), ("deepseek-flash", 0)):
+        peak_active = 0
+        preds = classify_report(
+            SAMPLE_REPORT,
+            extraction=res,
+            model=model,
+            caller=tracking_caller,
+            log_run=False,
+            max_workers=mw,
+        )
+        assert len(preds) == len(res.candidates)
+        assert peak_active == 1
 
 
 def test_classify_report_reuses_and_closes_worker_sessions(monkeypatch):
