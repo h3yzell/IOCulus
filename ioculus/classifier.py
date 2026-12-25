@@ -1049,7 +1049,8 @@ def _build_prediction_from_output(
         latency_seconds=latency_seconds,
     )
     if report is not None:
-        pred = verify_prediction(pred, report, candidate_map)
+        allowed_paths = {ev.path for ev in ctx.all_evidence()}
+        pred = verify_prediction(pred, report, candidate_map, allowed_paths=allowed_paths)
     return pred
 
 

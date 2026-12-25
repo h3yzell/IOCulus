@@ -38,6 +38,7 @@ from rich.table import Table
 from ioculus.classifier import (
     DEFAULT_TEMPERATURE,
     LlmCaller,
+    _resolve_batch_size,
     check_provider_key,
     detect_provider,
 )
@@ -191,6 +192,7 @@ def _summarise_model(
     num_reports: int,
     elapsed_seconds: float,
     ground_truth: dict[tuple[str, str, str], str] | None = None,
+    batch_size: int | None = None,
 ) -> dict[str, Any]:
     """Compute aggregate performance, verification, and cost metrics for one model."""
     preds = list(preds_by_key.values())
@@ -235,9 +237,12 @@ def _summarise_model(
     )
     cost_per_report = est_cost / num_reports if num_reports else 0.0
 
+    prompt_version = ",".join(sorted({p.prompt_version for p in preds if p.prompt_version}))
     summary: dict[str, Any] = {
         "model": model,
         "provider": detect_provider(model),
+        "prompt_version": prompt_version,
+        "batch_size": batch_size,
         "reports": num_reports,
         "candidates": total,
         "malicious": counts["malicious"],
@@ -322,6 +327,8 @@ def run_comparison(
     mock: bool = False,
     caller: LlmCaller | None = None,
     ground_truth: dict[tuple[str, str, str], str] | None = None,
+    batch_size: int | None = None,
+    use_cache: bool = False,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Run Method C across `models` on `report_files` and save comparison artifacts."""
     stamp = run_name or datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
@@ -348,6 +355,8 @@ def run_comparison(
                 mock=mock,
                 caller=caller,
                 quiet=True,
+                batch_size=batch_size,
+                use_cache=use_cache,
             )
             for p in preds:
                 key = (rf.name, p.type, p.value)
@@ -367,15 +376,22 @@ def run_comparison(
             num_reports=len(report_files),
             elapsed_seconds=elapsed_by_model[m],
             ground_truth=ground_truth,
+            batch_size=_resolve_batch_size(m, mock, caller, batch_size),
         )
         for m in models
     ]
 
+    prompt_versions = sorted(
+        {pv for s in summaries for pv in s["prompt_version"].split(",") if pv}
+    )
     summary_payload = {
         "timestamp": datetime.now(UTC).isoformat(),
         "run_dir": str(run_dir),
         "mock": mock,
         "temperature": temperature,
+        "batch_size": batch_size,
+        "use_cache": use_cache,
+        "prompt_versions": prompt_versions,
         "reports": [str(f) for f in report_files],
         "models": summaries,
     }
@@ -446,6 +462,18 @@ def main(argv: list[str] | None = None) -> int:
         help="comma-separated or repeated model names (default: deepseek-flash,claude-haiku-5-5,gpt-5.4-mini,qwen4-35b-a3b)",
     )
     ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    ap.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="candidates per LLM request; defaults to provider batch size, pass 1 for historical v1 mode",
+    )
+    ap.add_argument(
+        "--use-cache",
+        action="store_true",
+        default=False,
+        help="enable in-process LRU response cache during comparison (disabled by default)",
+    )
     ap.add_argument("--mock", action="store_true", help="run offline deterministic mock caller")
     ap.add_argument(
         "--check-keys",
@@ -484,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
             run_name=args.run_name,
             temperature=args.temperature,
             mock=args.mock,
+            batch_size=args.batch_size,
+            use_cache=args.use_cache,
         )
     except (ValueError, OSError, RuntimeError) as err:
         console.print(f"[red]ERROR: {err}[/red]")

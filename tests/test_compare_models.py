@@ -114,3 +114,165 @@ def test_estimate_model_cost_and_ground_truth_scoring(tmp_path):
     )
     assert summaries[0]["accuracy_pct"] == 100.0
     assert summaries[0]["malicious_f1_pct"] == 100.0
+
+
+def test_run_comparison_forwards_batch_and_cache_and_records_metadata(monkeypatch, tmp_path):
+    from scripts import compare_models as cm
+
+    report_path = tmp_path / "sample.json"
+    report_path.write_text(json.dumps(SAMPLE_REPORT), encoding="utf-8")
+
+    seen_kwargs: list[dict] = []
+    real_run_report = cm.run_report
+
+    def spy_run_report(*args, **kwargs):
+        seen_kwargs.append(dict(kwargs))
+        return real_run_report(*args, **kwargs)
+
+    monkeypatch.setattr(cm, "run_report", spy_run_report)
+
+    # Default run_comparison: batch_size=None, use_cache=False
+    run_dir, summaries = run_comparison(
+        report_files=[report_path],
+        models=["deepseek-flash"],
+        out_dir=tmp_path / "cmp",
+        run_name="meta_default",
+        mock=True,
+    )
+    assert seen_kwargs[0]["batch_size"] is None
+    assert seen_kwargs[0]["use_cache"] is False
+    summary_json = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary_json["batch_size"] is None
+    assert summary_json["use_cache"] is False
+    assert summary_json["prompt_versions"] == ["v1"]
+    assert summaries[0]["prompt_version"] == "v1"
+    assert summaries[0]["batch_size"] == 1
+
+    with (run_dir / "summary.csv").open("r", encoding="utf-8") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert csv_rows[0]["prompt_version"] == "v1"
+    assert csv_rows[0]["batch_size"] == "1"
+
+    # CLI flags --batch-size 1 and --use-cache are forwarded cleanly.
+    seen_kwargs.clear()
+    rc = compare_main([
+        str(report_path),
+        "--models",
+        "deepseek-flash",
+        "--mock",
+        "--batch-size",
+        "1",
+        "--use-cache",
+        "--out-dir",
+        str(tmp_path / "cmp"),
+        "--run-name",
+        "meta_cli",
+    ])
+    assert rc == 0
+    assert seen_kwargs[0]["batch_size"] == 1
+    assert seen_kwargs[0]["use_cache"] is True
+    cli_summary = json.loads((tmp_path / "cmp" / "meta_cli" / "summary.json").read_text(encoding="utf-8"))
+    assert cli_summary["batch_size"] == 1
+    assert cli_summary["use_cache"] is True
+
+
+def test_export_workbook_derives_dynamic_v2_and_legacy_v1_metadata(tmp_path):
+    from openpyxl import load_workbook
+
+    from scripts.export_benchmark_sheets import export_workbook
+
+    def _base_record(model: str, provider: str, **extra):
+        rec = {
+            "model": model,
+            "provider": provider,
+            "reports": 2,
+            "candidates": 26,
+            "malicious": 12,
+            "benign": 8,
+            "uncertain": 6,
+            "verified_true": 26,
+            "verified_false": 0,
+            "verify_rate_pct": 100.0,
+            "errors": 0,
+            "stix_exported": 12,
+            "agreement_vs_first_pct": 100.0,
+            "elapsed_seconds": 10.0,
+            "sec_per_candidate": 0.4,
+            "input_tokens": 1000,
+            "cached_input_tokens": 0,
+            "output_tokens": 200,
+            "total_tokens": 1200,
+            "est_cost_usd": 0.01,
+            "cost_per_1k_reports_usd": 5.0,
+            "cost_per_10k_reports_usd": 50.0,
+            "accuracy_pct": 96.2,
+            "malicious_precision_pct": 100.0,
+            "malicious_recall_pct": 100.0,
+            "malicious_f1_pct": 100.0,
+        }
+        rec.update(extra)
+        return rec
+
+    def _sheet_kv(xlsx_path):
+        wb = load_workbook(xlsx_path)
+        ws = wb["Pricing & Methodology"]
+        return {row[0]: row[1] for row in ws.iter_rows(values_only=True) if row and row[0]}
+
+    # Case A: modern v2-batch run with distinct cloud (8) and colab (4) batch sizes.
+    v2_root = tmp_path / "v2_run"
+    (v2_root / "cloud").mkdir(parents=True)
+    (v2_root / "colab").mkdir(parents=True)
+    (v2_root / "baselines_summary.json").write_text(
+        json.dumps([_base_record("baseline-a", "deterministic")]),
+        encoding="utf-8",
+    )
+    (v2_root / "cloud" / "summary.json").write_text(
+        json.dumps({
+            "timestamp": "2026-12-25T10:00:00+00:00",
+            "temperature": 0.0,
+            "batch_size": None,
+            "use_cache": False,
+            "prompt_versions": ["v2-batch"],
+            "models": [_base_record("deepseek-flash", "deepseek", prompt_version="v2-batch", batch_size=8)],
+        }),
+        encoding="utf-8",
+    )
+    (v2_root / "colab" / "summary.json").write_text(
+        json.dumps({
+            "timestamp": "2026-12-25T11:00:00+00:00",
+            "temperature": 0.0,
+            "batch_size": None,
+            "use_cache": False,
+            "prompt_versions": ["v2-batch"],
+            "models": [_base_record("qwen4-35b-a3b", "colab", prompt_version="v2-batch", batch_size=4)],
+        }),
+        encoding="utf-8",
+    )
+    v2_xlsx = export_workbook(v2_root, tmp_path / "v2.xlsx")
+    v2_meta = _sheet_kv(v2_xlsx)
+    assert "prompt_version=v2-batch" in v2_meta["Classifier Settings"]
+    assert "batch_size=8 (cloud), 4 (colab)" in v2_meta["Classifier Settings"]
+    assert "use_cache=False" in v2_meta["Classifier Settings"]
+    assert v2_meta["Evaluation Date"] == "2026-12-25"
+
+    # Case B: legacy v1 summary.json missing batch_size, use_cache, and prompt_version.
+    v1_root = tmp_path / "v1_run"
+    (v1_root / "cloud").mkdir(parents=True)
+    (v1_root / "baselines_summary.json").write_text(
+        json.dumps([_base_record("baseline-a", "deterministic")]),
+        encoding="utf-8",
+    )
+    (v1_root / "cloud" / "summary.json").write_text(
+        json.dumps({
+            "timestamp": "2026-12-18T08:00:00+00:00",
+            "temperature": 0.0,
+            "models": [_base_record("deepseek-flash", "deepseek")],
+        }),
+        encoding="utf-8",
+    )
+    v1_xlsx = export_workbook(v1_root, tmp_path / "v1.xlsx")
+    v1_meta = _sheet_kv(v1_xlsx)
+    assert "prompt_version=v1" in v1_meta["Classifier Settings"]
+    assert "batch_size=1 (legacy v1)" in v1_meta["Classifier Settings"]
+    assert "use_cache=False (legacy)" in v1_meta["Classifier Settings"]
+    assert v1_meta["Evaluation Date"] == "2026-12-18"
