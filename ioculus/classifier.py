@@ -37,7 +37,7 @@ from typing import Any
 import requests
 from pydantic import BaseModel, Field, StrictInt, ValidationError
 
-from .context import CandidateContext, build_context, format_context_for_prompt
+from .context import CandidateContext, build_context, context_prompt_paths, format_context_for_prompt
 from .models import Evidence, ExtractionResult, Label, Prediction
 from .parser import extract, load_report
 from .verifier import verify_prediction
@@ -1049,7 +1049,7 @@ def _build_prediction_from_output(
         latency_seconds=latency_seconds,
     )
     if report is not None:
-        allowed_paths = {ev.path for ev in ctx.all_evidence()}
+        allowed_paths = context_prompt_paths(ctx)
         pred = verify_prediction(pred, report, candidate_map, allowed_paths=allowed_paths)
     return pred
 

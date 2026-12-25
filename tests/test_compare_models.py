@@ -173,7 +173,24 @@ def test_run_comparison_forwards_batch_and_cache_and_records_metadata(monkeypatc
     assert seen_kwargs[0]["use_cache"] is True
     cli_summary = json.loads((tmp_path / "cmp" / "meta_cli" / "summary.json").read_text(encoding="utf-8"))
     assert cli_summary["batch_size"] == 1
-    assert cli_summary["use_cache"] is True
+    # In --mock mode, _cache_enabled() forces cache off so summary.json records effective state.
+    assert cli_summary["use_cache"] is False
+
+    # Invalid batch sizes are rejected by both run_comparison() and CLI argparse.
+    import pytest
+
+    with pytest.raises(ValueError, match="batch_size must be >= 1"):
+        run_comparison(
+            report_files=[report_path],
+            models=["deepseek-flash"],
+            out_dir=tmp_path / "cmp",
+            run_name="bad_bs",
+            mock=True,
+            batch_size=0,
+        )
+    for bad in ("0", "-2"):
+        with pytest.raises(SystemExit):
+            compare_main([str(report_path), "--models", "deepseek-flash", "--mock", "--batch-size", bad])
 
 
 def test_export_workbook_derives_dynamic_v2_and_legacy_v1_metadata(tmp_path):
@@ -276,3 +293,36 @@ def test_export_workbook_derives_dynamic_v2_and_legacy_v1_metadata(tmp_path):
     assert "batch_size=1 (legacy v1)" in v1_meta["Classifier Settings"]
     assert "use_cache=False (legacy)" in v1_meta["Classifier Settings"]
     assert v1_meta["Evaluation Date"] == "2026-12-18"
+
+    # Case C: mixed-generation cloud (legacy v1, no timestamp) + colab (v2-batch, batch_size=4, use_cache=True).
+    mix_root = tmp_path / "mix_run"
+    (mix_root / "cloud").mkdir(parents=True)
+    (mix_root / "colab").mkdir(parents=True)
+    (mix_root / "baselines_summary.json").write_text(
+        json.dumps([_base_record("baseline-a", "deterministic")]),
+        encoding="utf-8",
+    )
+    (mix_root / "cloud" / "summary.json").write_text(
+        json.dumps({
+            "temperature": 0.0,
+            "models": [_base_record("deepseek-flash", "deepseek")],
+        }),
+        encoding="utf-8",
+    )
+    (mix_root / "colab" / "summary.json").write_text(
+        json.dumps({
+            "timestamp": "2026-12-25T12:00:00+00:00",
+            "temperature": 0.2,
+            "use_cache": True,
+            "prompt_versions": ["v2-batch"],
+            "models": [_base_record("qwen4-35b-a3b", "colab", prompt_version="v2-batch", batch_size=4)],
+        }),
+        encoding="utf-8",
+    )
+    mix_xlsx = export_workbook(mix_root, tmp_path / "mix.xlsx")
+    mix_meta = _sheet_kv(mix_xlsx)
+    assert "temperature=0.0 (cloud), 0.2 (colab)" in mix_meta["Classifier Settings"]
+    assert "prompt_version=v1, v2-batch" in mix_meta["Classifier Settings"]
+    assert "batch_size=1 (legacy v1) (cloud), 4 (colab)" in mix_meta["Classifier Settings"]
+    assert "use_cache=False (legacy) (cloud), True (colab)" in mix_meta["Classifier Settings"]
+    assert mix_meta["Evaluation Date"] == "2026-12-25"

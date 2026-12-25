@@ -16,6 +16,7 @@ from rich.console import Console
 
 from ioculus.cli import run_report
 from scripts.compare_models import (
+    _positive_int,
     _summarise_model,
     print_summary_table,
     run_comparison,
@@ -104,7 +105,7 @@ def main() -> int:
     ap.add_argument("--phase", choices=("baselines", "cloud", "colab", "all"), default="all")
     ap.add_argument(
         "--batch-size",
-        type=int,
+        type=_positive_int,
         default=None,
         help="candidates per LLM request; defaults to provider batch size, pass 1 for historical v1 mode",
     )

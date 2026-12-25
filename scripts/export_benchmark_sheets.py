@@ -101,32 +101,42 @@ def _derive_methodology_metadata(
     if colab_payload is not None:
         named_payloads.append(("colab", colab_payload))
 
-    temperature = next(
-        (p["temperature"] for _, p in named_payloads if p.get("temperature") is not None),
-        0.0,
-    )
+    temp_entries = [
+        (label, p["temperature"])
+        for label, p in named_payloads
+        if p.get("temperature") is not None
+    ]
+    if not temp_entries:
+        temperature = "0.0"
+    elif len({val for _, val in temp_entries}) == 1:
+        temperature = str(temp_entries[0][1])
+    else:
+        temperature = ", ".join(f"{val} ({lbl})" for lbl, val in temp_entries)
 
     pv_set: set[str] = set()
     for _, payload in named_payloads:
+        group_pvs: set[str] = set()
         for pv in payload.get("prompt_versions") or []:
             if pv:
-                pv_set.add(str(pv))
+                group_pvs.add(str(pv))
         for model_rec in payload.get("models") or []:
             raw_pv = str(model_rec.get("prompt_version") or "")
             for part in raw_pv.split(","):
                 if part.strip():
-                    pv_set.add(part.strip())
+                    group_pvs.add(part.strip())
+        if not group_pvs:
+            for model_rec in payload.get("models") or []:
+                m_name = model_rec.get("model")
+                for pred in preds_map.get(m_name, {}).values():
+                    pv = pred.get("prompt_version")
+                    if pv:
+                        group_pvs.add(str(pv))
+        if not group_pvs:
+            group_pvs.add("v1")
+        pv_set.update(group_pvs)
+    prompt_versions = sorted(pv_set)
 
-    if not pv_set:
-        for model_preds in preds_map.values():
-            for pred in model_preds.values():
-                pv = pred.get("prompt_version")
-                if pv:
-                    pv_set.add(str(pv))
-    prompt_versions = sorted(pv_set) if pv_set else ["v1"]
-
-    group_batch_sizes: list[tuple[str, list[int]]] = []
-    all_batch_sizes: set[int] = set()
+    group_batch_labels: list[tuple[str, str]] = []
     for label, payload in named_payloads:
         sizes: set[int] = set()
         for model_rec in payload.get("models") or []:
@@ -138,35 +148,39 @@ def _derive_methodology_metadata(
             if isinstance(top_bs, int) and not isinstance(top_bs, bool):
                 sizes.add(top_bs)
         if sizes:
-            sorted_sizes = sorted(sizes)
-            group_batch_sizes.append((label, sorted_sizes))
-            all_batch_sizes.update(sorted_sizes)
+            group_batch_labels.append((label, "/".join(str(v) for v in sorted(sizes))))
+        else:
+            group_batch_labels.append((label, "1 (legacy v1)"))
 
-    if not all_batch_sizes:
-        batch_size_desc = "batch_size=1 (legacy v1)"
-    elif len(all_batch_sizes) == 1:
-        batch_size_desc = f"batch_size={next(iter(all_batch_sizes))}"
+    distinct_batch_labels = {val for _, val in group_batch_labels}
+    if len(distinct_batch_labels) == 1:
+        batch_size_desc = f"batch_size={next(iter(distinct_batch_labels))}"
     else:
-        parts = [f"{'/'.join(str(v) for v in vals)} ({lbl})" for lbl, vals in group_batch_sizes]
-        batch_size_desc = f"batch_size={', '.join(parts)}"
+        batch_size_desc = "batch_size=" + ", ".join(
+            f"{val} ({lbl})" for lbl, val in group_batch_labels
+        )
 
-    cache_entries: list[tuple[str, bool]] = [
-        (label, bool(payload["use_cache"]))
-        for label, payload in named_payloads
-        if "use_cache" in payload and payload["use_cache"] is not None
-    ]
-    if not cache_entries:
-        use_cache_desc = "False (legacy)"
-    elif len({val for _, val in cache_entries}) == 1:
-        use_cache_desc = str(cache_entries[0][1])
+    cache_entries: list[tuple[str, str]] = []
+    for label, payload in named_payloads:
+        raw_cache = payload.get("use_cache")
+        if isinstance(raw_cache, bool):
+            cache_entries.append((label, str(raw_cache)))
+        else:
+            cache_entries.append((label, "False (legacy)"))
+    if len({val for _, val in cache_entries}) == 1:
+        use_cache_desc = cache_entries[0][1]
     else:
         use_cache_desc = ", ".join(f"{val} ({lbl})" for lbl, val in cache_entries)
 
-    raw_ts = next(
-        (str(p["timestamp"]) for _, p in named_payloads if p.get("timestamp")),
-        "",
-    )
-    eval_date = raw_ts[:10] if len(raw_ts) >= 10 else (raw_ts or "unknown")
+    dates: list[str] = []
+    for _, p in named_payloads:
+        raw_ts = str(p.get("timestamp") or "")
+        if not raw_ts:
+            continue
+        date_str = raw_ts[:10] if len(raw_ts) >= 10 else raw_ts
+        if date_str not in dates:
+            dates.append(date_str)
+    eval_date = ", ".join(dates) if dates else "unknown"
 
     return {
         "temperature": temperature,

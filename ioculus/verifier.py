@@ -6,7 +6,9 @@ CAPEv2 report and the deterministic parser's candidate list:
 2. Verifies that the candidate's parser source paths resolve in the report.
 3. Requires at least one cited evidence item (`path` + `snippet`).
 4. Resolves every cited JSON path against the raw report via `jsonpath.resolve`.
-5. Checks that every cited snippet matches the resolved report value.
+5. When `allowed_paths` is supplied, requires every cited path to be present
+   in that candidate's own context block.
+6. Checks that every cited snippet matches the resolved report value.
 
 Any prediction that fails verification is set to `verified = False` and
 downgraded to `label = "uncertain"`, preventing unverified indicators from
@@ -160,7 +162,7 @@ def verify_predictions(
         if drop_invented and key not in cand_map:
             continue
         allowed = (
-            allowed_paths_by_candidate.get(key)
+            allowed_paths_by_candidate.get(key, ())
             if allowed_paths_by_candidate is not None
             else None
         )

@@ -38,6 +38,7 @@ from rich.table import Table
 from ioculus.classifier import (
     DEFAULT_TEMPERATURE,
     LlmCaller,
+    _cache_enabled,
     _resolve_batch_size,
     check_provider_key,
     detect_provider,
@@ -100,6 +101,16 @@ def estimate_model_cost(
         + (output_tokens / 1_000_000.0) * pricing["output"]
     )
     return round(cost, 6)
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from err
+    if val < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return val
 
 
 def _parse_models_arg(raw_models: list[str] | None) -> list[str]:
@@ -331,6 +342,8 @@ def run_comparison(
     use_cache: bool = False,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Run Method C across `models` on `report_files` and save comparison artifacts."""
+    if batch_size is not None and batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     stamp = run_name or datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     run_dir = out_dir / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -381,6 +394,7 @@ def run_comparison(
         for m in models
     ]
 
+    effective_use_cache = _cache_enabled(mock, caller, use_cache)
     prompt_versions = sorted(
         {pv for s in summaries for pv in s["prompt_version"].split(",") if pv}
     )
@@ -390,7 +404,7 @@ def run_comparison(
         "mock": mock,
         "temperature": temperature,
         "batch_size": batch_size,
-        "use_cache": use_cache,
+        "use_cache": effective_use_cache,
         "prompt_versions": prompt_versions,
         "reports": [str(f) for f in report_files],
         "models": summaries,
@@ -464,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     ap.add_argument(
         "--batch-size",
-        type=int,
+        type=_positive_int,
         default=None,
         help="candidates per LLM request; defaults to provider batch size, pass 1 for historical v1 mode",
     )

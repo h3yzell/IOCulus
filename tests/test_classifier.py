@@ -1,5 +1,6 @@
 """Unit tests for the LLM classifier (Method C: DeepSeek and Claude Haiku)."""
 import json
+import re
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -1100,14 +1101,13 @@ def test_batch_cross_candidate_citation_bleed_is_rejected_and_not_cached(monkeyp
     monkeypatch.setenv("IOCULUS_LLM_MAX_RETRIES", "0")
 
     res = extract(SAMPLE_REPORT, "sample.json")
-    import re as _re
 
     batch_calls = []
 
     def fake_post(self, url, headers=None, json=None, timeout=None):
         prompt = json["messages"][1]["content"]
         batch_calls.append(prompt)
-        chunks = _re.split(r"(?=^Candidate ID:\s*\d+\s*$)", prompt, flags=_re.M)
+        chunks = re.split(r"(?=^Candidate ID:\s*\d+\s*$)", prompt, flags=re.M)
         if len(chunks) <= 1:
             return _ok_openai_resp(
                 content=(
@@ -1118,8 +1118,8 @@ def test_batch_cross_candidate_citation_bleed_is_rejected_and_not_cached(monkeyp
             )
         items = []
         for chunk in chunks:
-            id_m = _re.match(r"^Candidate ID:\s*(\d+)\s*$", chunk, _re.M)
-            val_m = _re.search(r"^Candidate Value:\s*(.+)$", chunk, _re.M)
+            id_m = re.match(r"^Candidate ID:\s*(\d+)\s*$", chunk, re.M)
+            val_m = re.search(r"^Candidate Value:\s*(.+)$", chunk, re.M)
             if not id_m or not val_m:
                 continue
             cid = int(id_m.group(1))
@@ -1202,6 +1202,45 @@ def test_v1_classify_candidate_rejects_out_of_context_valid_report_path():
     assert pred.label == "uncertain"
     assert any(
         "path not in candidate context: network.http[0].uri" in n
+        for n in pred.verification_notes
+    )
+
+
+def test_context_prompt_paths_excludes_truncated_evidence(monkeypatch):
+    from ioculus.context import context_prompt_paths, format_context_for_prompt
+
+    res = extract(SAMPLE_REPORT, "sample.json")
+    cand = next(c for c in res.candidates if c.value == "evil-c2.com")
+    ctx = build_context(SAMPLE_REPORT, cand, "sample.json")
+    all_paths = {ev.path for ev in ctx.all_evidence()}
+    assert len(all_paths) >= 2
+
+    # Force a tight max_chars cap so later evidence lines are truncated out.
+    monkeypatch.setattr(clf, "context_prompt_paths", lambda c: context_prompt_paths(c, max_chars=260))
+    rendered = format_context_for_prompt(ctx, max_chars=260)
+    visible = context_prompt_paths(ctx, max_chars=260)
+    truncated = sorted(all_paths - visible)
+    assert truncated, "expected at least one evidence path to be truncated"
+    assert f"- [{truncated[0]}]" not in rendered
+
+    truncated_ev = next(ev for ev in ctx.all_evidence() if ev.path == truncated[0])
+
+    def cites_truncated(sys_p, usr_p, model, temp):
+        return json.dumps({
+            "label": "malicious",
+            "rationale": "Cited truncated evidence line",
+            "evidence": [{"path": truncated_ev.path, "snippet": truncated_ev.snippet}],
+        })
+
+    pred = classify_candidate(
+        ctx,
+        report=SAMPLE_REPORT,
+        candidate_map={(c.type, c.value): c for c in res.candidates},
+        caller=cites_truncated,
+    )
+    assert pred.verified is False and pred.label == "uncertain"
+    assert any(
+        f"path not in candidate context: {truncated_ev.path}" in n
         for n in pred.verification_notes
     )
 

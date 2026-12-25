@@ -244,3 +244,21 @@ def test_verify_predictions_scopes_each_candidate_independently():
     assert out[0].verified is True and out[0].label == "malicious"
     assert out[1].verified is False and out[1].label == "uncertain"
     assert any("path not in candidate context: network.http[0].uri" in n for n in out[1].verification_notes)
+
+    # Partial allowed_paths_by_candidate fails closed instead of allowing whole-report citations.
+    partial_out = verify_predictions(
+        [good, bleed],
+        REPORT,
+        EXTRACTION,
+        allowed_paths_by_candidate={("domain", "evil-c2.com"): {"network.http[0].uri"}},
+    )
+    assert partial_out[0].verified is True
+    assert partial_out[1].verified is False and partial_out[1].label == "uncertain"
+    assert any(
+        "path not in candidate context: network.http[0].uri" in n
+        for n in partial_out[1].verification_notes
+    )
+
+    # Empty allowed_paths set rejects all citations.
+    empty_allowed = verify_prediction(good, REPORT, CAND_MAP, allowed_paths=set())
+    assert empty_allowed.verified is False and empty_allowed.label == "uncertain"
