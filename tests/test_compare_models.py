@@ -397,8 +397,18 @@ def test_export_workbook_executive_summary_uses_dynamic_run_metrics(tmp_path):
 
     # Subtitle uses dynamic candidate count (30).
     assert "Evaluated on 30 candidates" in rows[1][0]
-    # Zero leftover historical v1 hardcoded figures.
-    for stale in ("96.2%", "$3.24", "$5.67", "$19.61", "1.98s/cand", "claude-haiku-5-5", "gpt-5.4-mini"):
+    # Zero leftover historical v1 hardcoded figures or default model names.
+    for stale in (
+        "96.2%",
+        "$3.24",
+        "$5.67",
+        "$19.61",
+        "1.98s/cand",
+        "deepseek-flash",
+        "claude-haiku-5-5",
+        "gpt-5.4-mini",
+        "qwen4-35b-a3b",
+    ):
         assert stale not in flat
     # Dynamic winners & extra provider appear with actual numbers.
     assert "deepseek-v4-pro" in flat
@@ -410,13 +420,16 @@ def test_export_workbook_executive_summary_uses_dynamic_run_metrics(tmp_path):
     # Primary Default picks gemini-2.5-flash (within 2% of 88.5% and cheaper than deepseek-v4-pro)
     rec_start = next(i for i, r in enumerate(rows) if r and r[0] == "Overall Production Business Recommendation")
     rec_rows = [r for r in rows[rec_start + 1 :] if r and r[0]]
-    assert rec_rows[0][0] == "Primary Default"
-    assert rec_rows[0][1] == "gemini-2.5-flash"
+    assert [(r[0], r[1]) for r in rec_rows] == [
+        ("Primary Default", "gemini-2.5-flash"),
+        ("DeepSeek Option", "deepseek-v4-pro"),
+        ("OpenAI Ecosystem", "gpt-4.1-mini"),
+    ]
     # No duplicate model entries in recommendations.
     rec_models = [r[1] for r in rec_rows]
     assert len(rec_models) == len(set(rec_models))
 
-    # Case 2: colab-only (no cloud models) does not crash and emits self-hosted rationale.
+    # Case 2: colab-only (no cloud models) does not crash and emits self-hosted GPU rationale.
     colab_only = tmp_path / "colab_only"
     (colab_only / "cloud").mkdir(parents=True)
     (colab_only / "colab").mkdir(parents=True)
@@ -431,12 +444,58 @@ def test_export_workbook_executive_summary_uses_dynamic_run_metrics(tmp_path):
     (colab_only / "colab" / "summary.json").write_text(
         json.dumps({
             "timestamp": "2026-12-25T11:00:00+00:00",
-            "models": [_rec("qwen4-35b-a3b", "colab", accuracy_pct=82.0, cost_per_1k_reports_usd=0.0, sec_per_candidate=12.5, batch_size=4)],
+            "models": [
+                _rec(
+                    "qwen4-35b-a3b",
+                    "colab",
+                    accuracy_pct=82.0,
+                    errors=1,
+                    cost_per_1k_reports_usd=0.0,
+                    sec_per_candidate=12.5,
+                    batch_size=4,
+                )
+            ],
         }),
         encoding="utf-8",
     )
-    _, colab_flat = _exec_text(export_workbook(colab_only, tmp_path / "colab_only.xlsx"))
+    colab_rows, colab_flat = _exec_text(export_workbook(colab_only, tmp_path / "colab_only.xlsx"))
     assert "qwen4-35b-a3b" in colab_flat
     assert "82.0% accuracy" in colab_flat
-    assert "$0/1M API tokens" in colab_flat
+    assert "1 error," in colab_flat
+    assert "$0/1M API tokens (self-hosted ~$0.11/hr GPU)" in colab_flat
     assert "12.50s/cand" in colab_flat
+    assert "Primary Default" not in colab_flat
+    c_rec_start = next(i for i, r in enumerate(colab_rows) if r and r[0] == "Overall Production Business Recommendation")
+    c_rec_rows = [r for r in colab_rows[c_rec_start + 1 :] if r and r[0]]
+    assert [(r[0], r[1]) for r in c_rec_rows] == [("Self-Hosted / Air-Gapped", "qwen4-35b-a3b")]
+
+    # Case 3: empty winners (no cloud or colab LLM models) & unpriced self-hosted model helper.
+    empty_root = tmp_path / "empty_llm"
+    (empty_root / "cloud").mkdir(parents=True)
+    (empty_root / "baselines_summary.json").write_text(
+        json.dumps([_rec("baseline-a", "deterministic")]),
+        encoding="utf-8",
+    )
+    (empty_root / "cloud" / "summary.json").write_text(
+        json.dumps({"timestamp": "2026-12-25T10:00:00+00:00", "models": []}),
+        encoding="utf-8",
+    )
+    empty_rows, _ = _exec_text(export_workbook(empty_root, tmp_path / "empty_llm.xlsx"))
+    e_rec_start = next(i for i, r in enumerate(empty_rows) if r and r[0] == "Overall Production Business Recommendation")
+    assert [r for r in empty_rows[e_rec_start + 1 :] if r and r[0]] == []
+
+    from scripts.export_benchmark_sheets import _format_provider_rationale
+
+    unpriced = _format_provider_rationale(
+        "colab",
+        {
+            "model": "custom-local-llm",
+            "accuracy_pct": None,
+            "verify_rate_pct": None,
+            "errors": 0,
+            "sec_per_candidate": 5.0,
+            "cost_per_1k_reports_usd": 0.0,
+        },
+    )
+    assert "(self-hosted)." in unpriced
+    assert "0.0% accuracy" in unpriced

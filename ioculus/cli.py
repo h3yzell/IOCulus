@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         "--batch-size",
         type=_positive_int,
         default=None,
-        help="candidates per LLM request; defaults to provider batch size, pass 1 for v1 single-candidate mode",
+        help="candidates per LLM request (defaults to IOCULUS_LLM_BATCH_SIZE / provider batch size; pass 1 for v1 single-candidate mode)",
     )
     run_p.add_argument(
         "--cache",

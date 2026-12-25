@@ -215,6 +215,14 @@ def test_cli_main_batch_size_and_cache_flags(tmp_path, monkeypatch):
     assert calls[-1]["batch_size"] == 4
     assert calls[-1]["use_cache"] is True
 
-    for bad in ("0", "-1"):
-        with pytest.raises(SystemExit):
+    assert cli_mod.main([
+        "run", str(report_file), "--method", "A", "--quiet", "--batch-size", "1", "--no-cache"
+    ]) == 0
+    assert calls[-1]["method"] == "A"
+    assert calls[-1]["batch_size"] == 1
+    assert calls[-1]["use_cache"] is False
+
+    for bad in ("0", "-1", "abc", "1.5"):
+        with pytest.raises(SystemExit) as exc:
             cli_mod.main(["run", str(report_file), "--mock", "--batch-size", bad])
+        assert exc.value.code == 2
