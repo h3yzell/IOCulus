@@ -326,3 +326,117 @@ def test_export_workbook_derives_dynamic_v2_and_legacy_v1_metadata(tmp_path):
     assert "batch_size=1 (legacy v1) (cloud), 4 (colab)" in mix_meta["Classifier Settings"]
     assert "use_cache=False (legacy) (cloud), True (colab)" in mix_meta["Classifier Settings"]
     assert mix_meta["Evaluation Date"] == "2026-12-25"
+
+
+def test_export_workbook_executive_summary_uses_dynamic_run_metrics(tmp_path):
+    from openpyxl import load_workbook
+
+    from scripts.export_benchmark_sheets import export_workbook
+
+    def _rec(model: str, provider: str, **extra):
+        rec = {
+            "model": model,
+            "provider": provider,
+            "reports": 2,
+            "candidates": 30,
+            "malicious": 12,
+            "benign": 10,
+            "uncertain": 8,
+            "verified_true": 29,
+            "verified_false": 1,
+            "verify_rate_pct": 96.7,
+            "errors": 0,
+            "stix_exported": 12,
+            "agreement_vs_first_pct": 100.0,
+            "elapsed_seconds": 15.0,
+            "sec_per_candidate": 0.75,
+            "input_tokens": 2000,
+            "cached_input_tokens": 0,
+            "output_tokens": 400,
+            "total_tokens": 2400,
+            "est_cost_usd": 0.02,
+            "cost_per_1k_reports_usd": 4.12,
+            "cost_per_10k_reports_usd": 41.2,
+            "accuracy_pct": 88.5,
+            "malicious_precision_pct": 91.0,
+            "malicious_recall_pct": 89.0,
+            "malicious_f1_pct": 90.0,
+        }
+        rec.update(extra)
+        return rec
+
+    def _exec_text(xlsx_path):
+        wb = load_workbook(xlsx_path)
+        ws = wb["Executive Summary"]
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+        flat = "\n".join(str(cell) for r in rows for cell in r if cell is not None)
+        return rows, flat
+
+    # Case 1: cloud-only (no colab), includes an extra provider (gemini) and alternate winner names.
+    root = tmp_path / "dyn_exec"
+    (root / "cloud").mkdir(parents=True)
+    (root / "baselines_summary.json").write_text(
+        json.dumps([_rec("baseline-a", "deterministic")]),
+        encoding="utf-8",
+    )
+    (root / "cloud" / "summary.json").write_text(
+        json.dumps({
+            "timestamp": "2026-12-25T10:00:00+00:00",
+            "temperature": 0.0,
+            "use_cache": False,
+            "prompt_versions": ["v2-batch"],
+            "models": [
+                _rec("deepseek-v4-pro", "deepseek", accuracy_pct=88.5, cost_per_1k_reports_usd=4.12, sec_per_candidate=0.75, batch_size=8),
+                _rec("gemini-2.5-flash", "gemini", accuracy_pct=87.9, cost_per_1k_reports_usd=2.50, sec_per_candidate=0.55, batch_size=8),
+                _rec("gpt-4.1-mini", "openai", accuracy_pct=84.0, cost_per_1k_reports_usd=9.25, sec_per_candidate=1.10, batch_size=8),
+            ],
+        }),
+        encoding="utf-8",
+    )
+    rows, flat = _exec_text(export_workbook(root, tmp_path / "dyn_exec.xlsx"))
+
+    # Subtitle uses dynamic candidate count (30).
+    assert "Evaluated on 30 candidates" in rows[1][0]
+    # Zero leftover historical v1 hardcoded figures.
+    for stale in ("96.2%", "$3.24", "$5.67", "$19.61", "1.98s/cand", "claude-haiku-5-5", "gpt-5.4-mini"):
+        assert stale not in flat
+    # Dynamic winners & extra provider appear with actual numbers.
+    assert "deepseek-v4-pro" in flat
+    assert "88.5% accuracy" in flat
+    assert "$4.12/1k reports" in flat
+    assert "0.75s/cand" in flat
+    assert "gemini-2.5-flash" in flat
+    assert "$2.50/1k reports" in flat
+    # Primary Default picks gemini-2.5-flash (within 2% of 88.5% and cheaper than deepseek-v4-pro)
+    rec_start = next(i for i, r in enumerate(rows) if r and r[0] == "Overall Production Business Recommendation")
+    rec_rows = [r for r in rows[rec_start + 1 :] if r and r[0]]
+    assert rec_rows[0][0] == "Primary Default"
+    assert rec_rows[0][1] == "gemini-2.5-flash"
+    # No duplicate model entries in recommendations.
+    rec_models = [r[1] for r in rec_rows]
+    assert len(rec_models) == len(set(rec_models))
+
+    # Case 2: colab-only (no cloud models) does not crash and emits self-hosted rationale.
+    colab_only = tmp_path / "colab_only"
+    (colab_only / "cloud").mkdir(parents=True)
+    (colab_only / "colab").mkdir(parents=True)
+    (colab_only / "baselines_summary.json").write_text(
+        json.dumps([_rec("baseline-a", "deterministic")]),
+        encoding="utf-8",
+    )
+    (colab_only / "cloud" / "summary.json").write_text(
+        json.dumps({"timestamp": "2026-12-25T10:00:00+00:00", "models": []}),
+        encoding="utf-8",
+    )
+    (colab_only / "colab" / "summary.json").write_text(
+        json.dumps({
+            "timestamp": "2026-12-25T11:00:00+00:00",
+            "models": [_rec("qwen4-35b-a3b", "colab", accuracy_pct=82.0, cost_per_1k_reports_usd=0.0, sec_per_candidate=12.5, batch_size=4)],
+        }),
+        encoding="utf-8",
+    )
+    _, colab_flat = _exec_text(export_workbook(colab_only, tmp_path / "colab_only.xlsx"))
+    assert "qwen4-35b-a3b" in colab_flat
+    assert "82.0% accuracy" in colab_flat
+    assert "$0/1M API tokens" in colab_flat
+    assert "12.50s/cand" in colab_flat

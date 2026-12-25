@@ -27,6 +27,16 @@ from .stix_export import build_bundle
 DEFAULT_OUT_DIR = Path("data") / "processed"
 
 
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from err
+    if val < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return val
+
+
 def _print_predictions_table(
     report_file: str,
     method: str,
@@ -145,6 +155,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_p.add_argument("--model", default=None, help=f"LLM model name (default: {DEFAULT_MODEL})")
     run_p.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    run_p.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=None,
+        help="candidates per LLM request; defaults to provider batch size, pass 1 for v1 single-candidate mode",
+    )
+    run_p.add_argument(
+        "--cache",
+        dest="use_cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable or disable the in-process LLM response cache (defaults to IOCULUS_LLM_CACHE / enabled)",
+    )
     run_p.add_argument("--mock", action="store_true", help="run offline deterministic mock LLM")
     run_p.add_argument(
         "--out-dir",
@@ -173,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
                 temperature=args.temperature,
                 mock=args.mock,
                 quiet=quiet_table,
+                batch_size=args.batch_size,
+                use_cache=args.use_cache,
             )
             processed += 1
         except (ValueError, OSError, RuntimeError) as err:

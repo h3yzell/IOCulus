@@ -182,3 +182,39 @@ def test_run_report_forwards_batch_size_and_use_cache(tmp_path, monkeypatch):
     )
     assert captured["batch_size"] == 1
     assert captured["use_cache"] is False
+
+
+def test_cli_main_batch_size_and_cache_flags(tmp_path, monkeypatch):
+    import pytest
+
+    import ioculus.cli as cli_mod
+
+    report_file = tmp_path / "qakbot_demo.json"
+    report_file.write_text(json.dumps(SAMPLE_REPORT), encoding="utf-8")
+    calls = []
+
+    def fake_run_report(path, **kwargs):
+        calls.append(dict(kwargs))
+        return None, [], tmp_path / "a.json", tmp_path / "a.stix.json"
+
+    monkeypatch.setattr(cli_mod, "run_report", fake_run_report)
+
+    assert cli_mod.main(["run", str(report_file), "--mock", "--quiet"]) == 0
+    assert calls[-1]["batch_size"] is None
+    assert calls[-1]["use_cache"] is None
+
+    assert cli_mod.main([
+        "run", str(report_file), "--mock", "--quiet", "--batch-size", "1", "--no-cache"
+    ]) == 0
+    assert calls[-1]["batch_size"] == 1
+    assert calls[-1]["use_cache"] is False
+
+    assert cli_mod.main([
+        "run", str(report_file), "--mock", "--quiet", "--batch-size", "4", "--cache"
+    ]) == 0
+    assert calls[-1]["batch_size"] == 4
+    assert calls[-1]["use_cache"] is True
+
+    for bad in ("0", "-1"):
+        with pytest.raises(SystemExit):
+            cli_mod.main(["run", str(report_file), "--mock", "--batch-size", bad])
