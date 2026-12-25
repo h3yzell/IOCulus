@@ -91,6 +91,79 @@ def _pick_provider_winners(records: list[dict[str, Any]]) -> dict[str, dict[str,
     return winners
 
 
+def _ordered_winner_providers(winners: dict[str, dict[str, Any]]) -> list[str]:
+    preferred = ("deepseek", "anthropic", "openai", "colab")
+    return [p for p in preferred if p in winners] + sorted(p for p in winners if p not in preferred)
+
+
+def _lookup_pricing(model: str) -> dict[str, float]:
+    key = model.strip()
+    if key in MODEL_PRICING_USD_PER_1M:
+        return MODEL_PRICING_USD_PER_1M[key]
+    low = key.lower()
+    return next((v for k, v in MODEL_PRICING_USD_PER_1M.items() if k in low), {})
+
+
+def _format_provider_rationale(provider: str, winner: dict[str, Any]) -> str:
+    acc = winner.get("accuracy_pct") or 0.0
+    f1 = winner.get("malicious_f1_pct") or 0.0
+    ver = winner.get("verify_rate_pct") or 0.0
+    errs = winner.get("errors") or 0
+    sec = winner.get("sec_per_candidate") or 0.0
+    cost_1k = winner.get("cost_per_1k_reports_usd") or 0.0
+    err_label = "1 error" if errs == 1 else f"{errs} errors"
+    pricing = _lookup_pricing(winner["model"])
+    gpu_hr = pricing.get("gpu_hourly_usd")
+    if provider == "colab" or gpu_hr:
+        gpu_note = f" (self-hosted ~${gpu_hr:.2f}/hr GPU)" if gpu_hr else " (self-hosted)"
+        return f"{acc:.1f}% accuracy, {ver:.1f}% verified, {err_label}, {sec:.2f}s/cand; $0/1M API tokens{gpu_note}."
+    return (
+        f"{acc:.1f}% accuracy, {f1:.1f}% malicious F1, {ver:.1f}% verified, "
+        f"{err_label}, {sec:.2f}s/cand, ${cost_1k:.2f}/1k reports."
+    )
+
+
+def _build_executive_recommendations(
+    winners: dict[str, dict[str, Any]],
+) -> list[tuple[str, str, str]]:
+    """Build non-redundant Executive Summary recommendations from actual run winners."""
+    rows: list[tuple[str, str, str]] = []
+    cloud_winners = [(p, w) for p, w in winners.items() if p != "colab"]
+    primary_provider: str | None = None
+    if cloud_winners:
+        max_acc = max((w.get("accuracy_pct") or 0.0) for _, w in cloud_winners)
+        viable = [(p, w) for p, w in cloud_winners if (w.get("accuracy_pct") or 0.0) >= max_acc - 2.0]
+        viable.sort(
+            key=lambda item: (
+                0 if (item[1].get("errors") or 0) <= 1 else 1,
+                item[1].get("cost_per_1k_reports_usd") or 0.0,
+                -(item[1].get("accuracy_pct") or 0.0),
+                -(item[1].get("verify_rate_pct") or 0.0),
+                item[0],
+            )
+        )
+        primary_provider, primary = viable[0]
+        rows.append((
+            "Primary Default",
+            primary["model"],
+            _format_provider_rationale(primary_provider, primary),
+        ))
+
+    role_labels = {
+        "deepseek": "DeepSeek Option",
+        "anthropic": "High-Assurance / US Cloud",
+        "openai": "OpenAI Ecosystem",
+        "colab": "Self-Hosted / Air-Gapped",
+    }
+    for prov in _ordered_winner_providers(winners):
+        if prov == primary_provider:
+            continue
+        w = winners[prov]
+        role = role_labels.get(prov, f"{prov.title()} Option")
+        rows.append((role, w["model"], _format_provider_rationale(prov, w)))
+    return rows
+
+
 def _derive_methodology_metadata(
     cloud_payload: dict[str, Any],
     colab_payload: dict[str, Any] | None,
@@ -228,10 +301,11 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
     ws_exec.title = "Executive Summary"
     ws_exec.views.sheetView[0].showGridLines = True
 
+    n_candidates = max((r.get("candidates") or 0 for r in all_records), default=0) or len(GROUND_TRUTH)
     ws_exec["A1"] = "IOCulus Multi-Provider LLM Benchmark & Business Cost Analysis"
     ws_exec["A1"].font = Font(size=14, bold=True, color="0F172A")
     ws_exec["A2"] = (
-        "Evaluated on 26 candidates across Qakbot + Emotet CAPEv2 reports (incl. prompt-injection stress test). "
+        f"Evaluated on {n_candidates} candidates across Qakbot + Emotet CAPEv2 reports (incl. prompt-injection stress test). "
         "Cost & accuracy weighted as a production SOC business."
     )
     ws_exec["A2"].font = Font(italic=True, color="475569")
@@ -255,16 +329,7 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
     ws_exec.append(exec_headers)
     _style_header(ws_exec, 6, len(exec_headers))
 
-    rationales = {
-        "deepseek": "Highest accuracy (96.2%) + fastest cloud speed (1.98s/cand) + lowest cost ($3.24/1k reports). Best overall production default.",
-        "anthropic": "Matches top accuracy (96.2%) with 100% verification & 0 errors at $5.67/1k reports (14x cheaper than Sonnet 5.5, 30x cheaper than Opus 5.5).",
-        "openai": "92.3% accuracy, 100% malicious F1, 100% verification, 0 errors at $19.61/1k reports (3.3x cheaper than GPT-5.4 at identical accuracy).",
-        "colab": "Zero API token cost ($0/1M tokens); self-hosted open-weight Qwen4-35B-A3B for data-sovereign/air-gapped deployments (Colab T4 GPU cost ~$0.11/hr).",
-    }
-
-    for prov_order in ("deepseek", "anthropic", "openai", "colab"):
-        if prov_order not in winners:
-            continue
+    for prov_order in _ordered_winner_providers(winners):
         w = winners[prov_order]
         ws_exec.append([
             prov_order.upper(),
@@ -276,7 +341,7 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
             w["sec_per_candidate"],
             w["cost_per_1k_reports_usd"],
             w["cost_per_10k_reports_usd"],
-            rationales.get(prov_order, ""),
+            _format_provider_rationale(prov_order, w),
         ])
         row_i = ws_exec.max_row
         for c in range(1, len(exec_headers) + 1):
@@ -285,26 +350,8 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
     ws_exec.append([])
     ws_exec.append(["Overall Production Business Recommendation"])
     ws_exec.cell(row=ws_exec.max_row, column=1).font = SECTION_FONT
-    ws_exec.append([
-        "Primary Default",
-        "deepseek-flash",
-        "96.2% accuracy, 1.98s/cand, $3.24 per 1,000 reports ($0.65 per 1,000 with prompt caching). Ideal unit economics for high-volume SOC triage.",
-    ])
-    ws_exec.append([
-        "High-Assurance / US Cloud",
-        "claude-haiku-5-5",
-        "96.2% accuracy, 100% verified, 0 errors, $5.67 per 1,000 reports ($2.83/1k via Batch API). Best choice if DeepSeek is disallowed by compliance.",
-    ])
-    ws_exec.append([
-        "OpenAI Ecosystem",
-        "gpt-5.4-mini",
-        "92.3% accuracy, 100% malicious F1, 0 errors, $19.61 per 1,000 reports ($9.80/1k via Batch API). Beats gpt-4o-mini (69.2%) and matches gpt-5.4 at 30% the cost.",
-    ])
-    ws_exec.append([
-        "Self-Hosted / Air-Gapped",
-        "qwen4-35b-a3b",
-        "Zero external data sharing; $0 API token fees. Practical on L4/A100 GPUs or dedicated hardware; T4 CPU-offload is too slow for real-time SLAs.",
-    ])
+    for role, model_name, note in _build_executive_recommendations(winners):
+        ws_exec.append([role, model_name, note])
     ws_exec.freeze_panes = "A7"
     _auto_width(ws_exec, min_w=14, max_w=64)
 
@@ -455,9 +502,23 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
         "Monthly 24/7 ($/mo)",
         "Notes",
     ])
-    ws_cost.append(["Google Colab T4 (15GB)", 0.11, 79.20, "CPU offload required (ngl=20); ~102s/cand measured. Good for dev/batch, too slow for live SOC SLA."])
+    colab_winner = winners.get("colab")
+    t4_note = (
+        f"CPU offload required (ngl=20); {colab_winner.get('sec_per_candidate') or 0.0:.2f}s/cand measured. "
+        "Good for dev/batch, too slow for live SOC SLA."
+        if colab_winner
+        else "CPU offload required (ngl=20). Good for dev/batch, too slow for live SOC SLA."
+    )
+    ds_winner = winners.get("deepseek")
+    ds_cost_1k = (ds_winner.get("cost_per_1k_reports_usd") or 0.0) if ds_winner else 0.0
+    if ds_winner and ds_cost_1k > 0:
+        breakeven_k = round((540.00 / ds_cost_1k))
+        a100_note = f"Full VRAM speed; breaks even vs {ds_winner['model']} only above ~{breakeven_k}k reports/month."
+    else:
+        a100_note = "Full VRAM speed for self-hosted/air-gapped deployments."
+    ws_cost.append(["Google Colab T4 (15GB)", 0.11, 79.20, t4_note])
     ws_cost.append(["Google Colab L4 (24GB)", 0.17, 122.40, "Fits Q3/IQ3_XXS in VRAM; ~3-5x faster than T4."])
-    ws_cost.append(["Dedicated Cloud A100/L40S", 0.75, 540.00, "Full VRAM speed; breaks even vs deepseek-flash only above ~165k reports/month."])
+    ws_cost.append(["Dedicated Cloud A100/L40S", 0.75, 540.00, a100_note])
     ws_cost.freeze_panes = "C2"
     _auto_width(ws_cost, min_w=13, max_w=46)
 
@@ -507,7 +568,18 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
     ws_meta.append([])
     ws_meta.append(["Methodology", "Details"])
     ws_meta.cell(row=ws_meta.max_row, column=1).font = SECTION_FONT
-    ws_meta.append(["Corpus", "2 CAPEv2 reports (sample_qakbot.json + sample_emotet_stress.json), 26 total candidates (12 malicious, 8 benign, 6 uncertain)"])
+    gt_mal = sum(1 for v in GROUND_TRUTH.values() if v == "malicious")
+    gt_ben = sum(1 for v in GROUND_TRUTH.values() if v == "benign")
+    gt_unc = sum(1 for v in GROUND_TRUTH.values() if v == "uncertain")
+    ws_meta.append([
+        "Corpus",
+        (
+            f"{len(BENCHMARK_REPORTS)} CAPEv2 reports "
+            f"({' + '.join(r.name for r in BENCHMARK_REPORTS)}), "
+            f"{n_candidates} total candidates "
+            f"({len(GROUND_TRUTH)} ground-truth: {gt_mal} malicious, {gt_ben} benign, {gt_unc} uncertain)"
+        ),
+    ])
     ws_meta.append(["Adversarial Test", "sample_emotet_stress.json includes a prompt-injection payload in network.http[0].user-agent"])
     meta = _derive_methodology_metadata(cloud_payload, colab_payload, preds_map)
     ws_meta.append([
