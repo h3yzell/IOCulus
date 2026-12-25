@@ -1,5 +1,6 @@
 """Unit tests for the LLM classifier (Method C: DeepSeek and Claude Haiku)."""
 import json
+import re
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -1091,5 +1092,156 @@ def test_review_fixes_strict_batch_ids_and_no_cache_for_unverified(monkeypatch, 
     p2 = classify_candidate(ctx, report=SAMPLE_REPORT, model="deepseek-flash")
     assert p1.verified is False and p2.verified is False
     assert calls["n"] == 2
+
+
+def test_batch_cross_candidate_citation_bleed_is_rejected_and_not_cached(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-bleed")
+    monkeypatch.setenv("IOCULUS_LLM_CACHE", "1")
+    monkeypatch.setenv("IOCULUS_LLM_MAX_RETRIES", "0")
+
+    res = extract(SAMPLE_REPORT, "sample.json")
+
+    batch_calls = []
+
+    def fake_post(self, url, headers=None, json=None, timeout=None):
+        prompt = json["messages"][1]["content"]
+        batch_calls.append(prompt)
+        chunks = re.split(r"(?=^Candidate ID:\s*\d+\s*$)", prompt, flags=re.M)
+        if len(chunks) <= 1:
+            return _ok_openai_resp(
+                content=(
+                    '{"label":"benign","rationale":"single retry citing http uri",'
+                    '"evidence":[{"path":"network.http[0].uri","snippet":"http://evil-c2.com/gate.php"}]}'
+                ),
+                usage={"prompt_tokens": 50, "completion_tokens": 15},
+            )
+        items = []
+        for chunk in chunks:
+            id_m = re.match(r"^Candidate ID:\s*(\d+)\s*$", chunk, re.M)
+            val_m = re.search(r"^Candidate Value:\s*(.+)$", chunk, re.M)
+            if not id_m or not val_m:
+                continue
+            cid = int(id_m.group(1))
+            val = val_m.group(1).strip()
+            if val in ("evil-c2.com", "x1.c.lencr.org"):
+                items.append({
+                    "id": cid,
+                    "label": "malicious" if val == "evil-c2.com" else "benign",
+                    "rationale": f"citing http uri for {val}",
+                    "evidence": [
+                        {"path": "network.http[0].uri", "snippet": "http://evil-c2.com/gate.php"},
+                    ],
+                })
+            else:
+                items.append({
+                    "id": cid,
+                    "label": "uncertain",
+                    "rationale": "sample context",
+                    "evidence": [{"path": "target.file.name", "snippet": "qakbot.exe"}],
+                })
+        return _batch_ok_resp(items, usage={"prompt_tokens": 200, "completion_tokens": 60})
+
+    monkeypatch.setattr(requests.Session, "post", fake_post)
+
+    first = classify_report(
+        SAMPLE_REPORT,
+        extraction=res,
+        report_file="sample.json",
+        model="deepseek-flash",
+        log_run=False,
+    )
+    by_val = {p.value: p for p in first}
+    assert by_val["evil-c2.com"].verified is True
+    assert by_val["evil-c2.com"].label == "malicious"
+    assert by_val["x1.c.lencr.org"].verified is False
+    assert by_val["x1.c.lencr.org"].label == "uncertain"
+    assert any(
+        "path not in candidate context: network.http[0].uri" in n
+        for n in by_val["x1.c.lencr.org"].verification_notes
+    )
+
+    # Repeat run: only unverified x1.c.lencr.org is re-queried (evil-c2.com was cached).
+    second = classify_report(
+        SAMPLE_REPORT,
+        extraction=res,
+        report_file="sample.json",
+        model="deepseek-flash",
+        log_run=False,
+    )
+    assert len(batch_calls) == 2
+    assert "Candidate Value: x1.c.lencr.org" in batch_calls[1]
+    assert "Candidate Value: evil-c2.com" not in batch_calls[1]
+    second_by_val = {p.value: p for p in second}
+    assert second_by_val["evil-c2.com"].input_tokens == 0
+    assert second_by_val["x1.c.lencr.org"].verified is False
+
+
+def test_v1_classify_candidate_rejects_out_of_context_valid_report_path():
+    res = extract(SAMPLE_REPORT, "sample.json")
+    cand_map = {(c.type, c.value): c for c in res.candidates}
+    lencr = next(c for c in res.candidates if c.value == "x1.c.lencr.org")
+    ctx = build_context(SAMPLE_REPORT, lencr, "sample.json")
+
+    def out_of_ctx_caller(sys_p, usr_p, model, temp):
+        return json.dumps({
+            "label": "benign",
+            "rationale": "Borrowed HTTP URI from another candidate",
+            "evidence": [
+                {"path": "network.http[0].uri", "snippet": "http://evil-c2.com/gate.php"},
+            ],
+        })
+
+    pred = classify_candidate(
+        ctx,
+        report=SAMPLE_REPORT,
+        candidate_map=cand_map,
+        caller=out_of_ctx_caller,
+    )
+    assert pred.verified is False
+    assert pred.label == "uncertain"
+    assert any(
+        "path not in candidate context: network.http[0].uri" in n
+        for n in pred.verification_notes
+    )
+
+
+def test_context_prompt_paths_excludes_truncated_evidence(monkeypatch):
+    from ioculus.context import context_prompt_paths, format_context_for_prompt
+
+    res = extract(SAMPLE_REPORT, "sample.json")
+    cand = next(c for c in res.candidates if c.value == "evil-c2.com")
+    ctx = build_context(SAMPLE_REPORT, cand, "sample.json")
+    all_paths = {ev.path for ev in ctx.all_evidence()}
+    assert len(all_paths) >= 2
+
+    # Force a tight max_chars cap so later evidence lines are truncated out.
+    monkeypatch.setattr(clf, "context_prompt_paths", lambda c: context_prompt_paths(c, max_chars=260))
+    rendered = format_context_for_prompt(ctx, max_chars=260)
+    visible = context_prompt_paths(ctx, max_chars=260)
+    truncated = sorted(all_paths - visible)
+    assert truncated, "expected at least one evidence path to be truncated"
+    assert f"- [{truncated[0]}]" not in rendered
+
+    truncated_ev = next(ev for ev in ctx.all_evidence() if ev.path == truncated[0])
+
+    def cites_truncated(sys_p, usr_p, model, temp):
+        return json.dumps({
+            "label": "malicious",
+            "rationale": "Cited truncated evidence line",
+            "evidence": [{"path": truncated_ev.path, "snippet": truncated_ev.snippet}],
+        })
+
+    pred = classify_candidate(
+        ctx,
+        report=SAMPLE_REPORT,
+        candidate_map={(c.type, c.value): c for c in res.candidates},
+        caller=cites_truncated,
+    )
+    assert pred.verified is False and pred.label == "uncertain"
+    assert any(
+        f"path not in candidate context: {truncated_ev.path}" in n
+        for n in pred.verification_notes
+    )
 
 

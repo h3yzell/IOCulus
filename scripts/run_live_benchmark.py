@@ -16,6 +16,7 @@ from rich.console import Console
 
 from ioculus.cli import run_report
 from scripts.compare_models import (
+    _positive_int,
     _summarise_model,
     print_summary_table,
     run_comparison,
@@ -102,6 +103,18 @@ def run_baselines(out_dir: Path) -> list[dict[str, Any]]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", choices=("baselines", "cloud", "colab", "all"), default="all")
+    ap.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=None,
+        help="candidates per LLM request; defaults to provider batch size, pass 1 for historical v1 mode",
+    )
+    ap.add_argument(
+        "--use-cache",
+        action="store_true",
+        default=False,
+        help="enable in-process LRU response cache during benchmark (disabled by default)",
+    )
     ap.add_argument("--out-dir", type=Path, default=Path("data") / "processed" / "comparisons")
     ap.add_argument("--run-name", default="live_benchmark_2026_12")
     args = ap.parse_args()
@@ -124,6 +137,8 @@ def main() -> int:
             out_dir=run_root,
             run_name="cloud",
             ground_truth=GROUND_TRUTH,
+            batch_size=args.batch_size,
+            use_cache=args.use_cache,
         )
         print_summary_table(c_summaries, console=console)
 
@@ -134,6 +149,8 @@ def main() -> int:
             out_dir=run_root,
             run_name="colab",
             ground_truth=GROUND_TRUTH,
+            batch_size=args.batch_size,
+            use_cache=args.use_cache,
         )
         print_summary_table(q_summaries, console=console)
 

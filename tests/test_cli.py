@@ -157,3 +157,28 @@ def test_cli_run_method_b_without_lists_fails_with_hint(tmp_path, monkeypatch, c
                "--quiet"])
     assert rc == 1
     assert "update_warninglists.py" in capsys.readouterr().out
+
+
+def test_run_report_forwards_batch_size_and_use_cache(tmp_path, monkeypatch):
+    import ioculus.cli as cli_mod
+
+    report_file = tmp_path / "qakbot_demo.json"
+    report_file.write_text(json.dumps(SAMPLE_REPORT), encoding="utf-8")
+    captured = {}
+
+    def fake_classify_report(*args, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(cli_mod, "classify_report", fake_classify_report)
+    cli_mod.run_report(
+        report_file,
+        method="C",
+        out_dir=tmp_path / "out",
+        mock=True,
+        quiet=True,
+        batch_size=1,
+        use_cache=False,
+    )
+    assert captured["batch_size"] == 1
+    assert captured["use_cache"] is False

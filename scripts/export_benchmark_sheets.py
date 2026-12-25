@@ -91,11 +91,113 @@ def _pick_provider_winners(records: list[dict[str, Any]]) -> dict[str, dict[str,
     return winners
 
 
+def _derive_methodology_metadata(
+    cloud_payload: dict[str, Any],
+    colab_payload: dict[str, Any] | None,
+    preds_map: dict[str, dict[tuple[str, str, str], dict[str, Any]]],
+) -> dict[str, Any]:
+    """Derive benchmark metadata from summary payloads and predictions with legacy v1 fallback."""
+    named_payloads: list[tuple[str, dict[str, Any]]] = [("cloud", cloud_payload)]
+    if colab_payload is not None:
+        named_payloads.append(("colab", colab_payload))
+
+    temp_entries = [
+        (label, p["temperature"])
+        for label, p in named_payloads
+        if p.get("temperature") is not None
+    ]
+    if not temp_entries:
+        temperature = "0.0"
+    elif len({val for _, val in temp_entries}) == 1:
+        temperature = str(temp_entries[0][1])
+    else:
+        temperature = ", ".join(f"{val} ({lbl})" for lbl, val in temp_entries)
+
+    pv_set: set[str] = set()
+    for _, payload in named_payloads:
+        group_pvs: set[str] = set()
+        for pv in payload.get("prompt_versions") or []:
+            if pv:
+                group_pvs.add(str(pv))
+        for model_rec in payload.get("models") or []:
+            raw_pv = str(model_rec.get("prompt_version") or "")
+            for part in raw_pv.split(","):
+                if part.strip():
+                    group_pvs.add(part.strip())
+        if not group_pvs:
+            for model_rec in payload.get("models") or []:
+                m_name = model_rec.get("model")
+                for pred in preds_map.get(m_name, {}).values():
+                    pv = pred.get("prompt_version")
+                    if pv:
+                        group_pvs.add(str(pv))
+        if not group_pvs:
+            group_pvs.add("v1")
+        pv_set.update(group_pvs)
+    prompt_versions = sorted(pv_set)
+
+    group_batch_labels: list[tuple[str, str]] = []
+    for label, payload in named_payloads:
+        sizes: set[int] = set()
+        for model_rec in payload.get("models") or []:
+            bs = model_rec.get("batch_size")
+            if isinstance(bs, int) and not isinstance(bs, bool):
+                sizes.add(bs)
+        if not sizes:
+            top_bs = payload.get("batch_size")
+            if isinstance(top_bs, int) and not isinstance(top_bs, bool):
+                sizes.add(top_bs)
+        if sizes:
+            group_batch_labels.append((label, "/".join(str(v) for v in sorted(sizes))))
+        else:
+            group_batch_labels.append((label, "1 (legacy v1)"))
+
+    distinct_batch_labels = {val for _, val in group_batch_labels}
+    if len(distinct_batch_labels) == 1:
+        batch_size_desc = f"batch_size={next(iter(distinct_batch_labels))}"
+    else:
+        batch_size_desc = "batch_size=" + ", ".join(
+            f"{val} ({lbl})" for lbl, val in group_batch_labels
+        )
+
+    cache_entries: list[tuple[str, str]] = []
+    for label, payload in named_payloads:
+        raw_cache = payload.get("use_cache")
+        if isinstance(raw_cache, bool):
+            cache_entries.append((label, str(raw_cache)))
+        else:
+            cache_entries.append((label, "False (legacy)"))
+    if len({val for _, val in cache_entries}) == 1:
+        use_cache_desc = cache_entries[0][1]
+    else:
+        use_cache_desc = ", ".join(f"{val} ({lbl})" for lbl, val in cache_entries)
+
+    dates: list[str] = []
+    for _, p in named_payloads:
+        raw_ts = str(p.get("timestamp") or "")
+        if not raw_ts:
+            continue
+        date_str = raw_ts[:10] if len(raw_ts) >= 10 else raw_ts
+        if date_str not in dates:
+            dates.append(date_str)
+    eval_date = ", ".join(dates) if dates else "unknown"
+
+    return {
+        "temperature": temperature,
+        "prompt_versions": prompt_versions,
+        "batch_size_desc": batch_size_desc,
+        "use_cache_desc": use_cache_desc,
+        "eval_date": eval_date,
+    }
+
+
 def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
     baselines = json.loads((run_root / "baselines_summary.json").read_text(encoding="utf-8"))
-    cloud = json.loads((run_root / "cloud" / "summary.json").read_text(encoding="utf-8"))["models"]
+    cloud_payload = json.loads((run_root / "cloud" / "summary.json").read_text(encoding="utf-8"))
+    cloud = cloud_payload["models"]
     colab_path = run_root / "colab" / "summary.json"
-    colab = json.loads(colab_path.read_text(encoding="utf-8"))["models"] if colab_path.is_file() else []
+    colab_payload = json.loads(colab_path.read_text(encoding="utf-8")) if colab_path.is_file() else None
+    colab = colab_payload["models"] if colab_payload is not None else []
 
     all_records = baselines + cloud + colab
 
@@ -407,8 +509,17 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
     ws_meta.cell(row=ws_meta.max_row, column=1).font = SECTION_FONT
     ws_meta.append(["Corpus", "2 CAPEv2 reports (sample_qakbot.json + sample_emotet_stress.json), 26 total candidates (12 malicious, 8 benign, 6 uncertain)"])
     ws_meta.append(["Adversarial Test", "sample_emotet_stress.json includes a prompt-injection payload in network.http[0].user-agent"])
-    ws_meta.append(["Classifier Settings", "temperature=0.0 (fallback omitted where deprecated), prompt_version=v1, native JSON mode + deterministic JSONPath verifier"])
-    ws_meta.append(["Evaluation Date", "2026-12-18"])
+    meta = _derive_methodology_metadata(cloud_payload, colab_payload, preds_map)
+    ws_meta.append([
+        "Classifier Settings",
+        (
+            f"temperature={meta['temperature']} (fallback omitted where deprecated), "
+            f"prompt_version={', '.join(meta['prompt_versions'])}, "
+            f"{meta['batch_size_desc']}, use_cache={meta['use_cache_desc']}, "
+            "native JSON mode + deterministic JSONPath verifier"
+        ),
+    ])
+    ws_meta.append(["Evaluation Date", meta["eval_date"]])
     _auto_width(ws_meta, min_w=14, max_w=64)
 
     out_xlsx.parent.mkdir(parents=True, exist_ok=True)

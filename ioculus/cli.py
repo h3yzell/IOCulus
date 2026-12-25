@@ -60,6 +60,8 @@ def run_report(
     mock: bool = False,
     caller: LlmCaller | None = None,
     quiet: bool = False,
+    batch_size: int | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[ExtractionResult, list[Prediction], Path, Path]:
     """Run the full IOCulus pipeline on one report and save audit + STIX outputs.
 
@@ -93,6 +95,8 @@ def run_report(
             mock=mock,
             log_run=True,
             log_path=run_log,
+            batch_size=batch_size,
+            use_cache=use_cache,
         )
     else:
         raise ValueError(f"Unsupported method {method!r} (expected 'A', 'B' or 'C')")

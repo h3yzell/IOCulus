@@ -6,7 +6,9 @@ CAPEv2 report and the deterministic parser's candidate list:
 2. Verifies that the candidate's parser source paths resolve in the report.
 3. Requires at least one cited evidence item (`path` + `snippet`).
 4. Resolves every cited JSON path against the raw report via `jsonpath.resolve`.
-5. Checks that every cited snippet matches the resolved report value.
+5. When `allowed_paths` is supplied, requires every cited path to be present
+   in that candidate's own context block.
+6. Checks that every cited snippet matches the resolved report value.
 
 Any prediction that fails verification is set to `verified = False` and
 downgraded to `label = "uncertain"`, preventing unverified indicators from
@@ -14,6 +16,7 @@ being exported to STIX 2.1.
 """
 import json
 import re
+from collections.abc import Collection
 from typing import Any
 
 from .context import sanitize_snippet
@@ -78,6 +81,7 @@ def verify_prediction(
     pred: Prediction,
     report: dict,
     candidate_map: dict[tuple[str, str], Candidate] | None = None,
+    allowed_paths: Collection[str] | None = None,
 ) -> Prediction:
     """Verify a single `Prediction` against the original `report` and parser candidates."""
     notes: list[str] = []
@@ -117,6 +121,10 @@ def verify_prediction(
             notes.append(f"path does not resolve: {ev.path}")
             continue
 
+        if allowed_paths is not None and ev.path not in allowed_paths:
+            notes.append(f"path not in candidate context: {ev.path}")
+            continue
+
         if not snippet_matches(ev.snippet, resolved):
             preview = sanitize_snippet(resolved, max_len=80)
             notes.append(
@@ -139,6 +147,7 @@ def verify_predictions(
     report: dict,
     extraction: ExtractionResult,
     drop_invented: bool = False,
+    allowed_paths_by_candidate: dict[tuple[str, str], Collection[str]] | None = None,
 ) -> list[Prediction]:
     """Verify a list of predictions against `report` and `extraction`.
 
@@ -149,7 +158,13 @@ def verify_predictions(
     cand_map: dict[tuple[str, str], Candidate] = {(c.type, c.value): c for c in extraction.candidates}
     verified_list: list[Prediction] = []
     for p in predictions:
-        if drop_invented and (p.type, p.value) not in cand_map:
+        key = (p.type, p.value)
+        if drop_invented and key not in cand_map:
             continue
-        verified_list.append(verify_prediction(p, report, cand_map))
+        allowed = (
+            allowed_paths_by_candidate.get(key, ())
+            if allowed_paths_by_candidate is not None
+            else None
+        )
+        verified_list.append(verify_prediction(p, report, cand_map, allowed_paths=allowed))
     return verified_list
