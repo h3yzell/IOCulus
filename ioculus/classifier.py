@@ -37,7 +37,12 @@ from typing import Any
 import requests
 from pydantic import BaseModel, Field, StrictInt, ValidationError
 
-from .context import CandidateContext, build_context, context_prompt_paths, format_context_for_prompt
+from .context import (
+    CandidateContext,
+    build_context,
+    context_prompt_paths,
+    format_context_for_prompt,
+)
 from .models import Evidence, ExtractionResult, Label, Prediction
 from .parser import extract, load_report
 from .verifier import verify_prediction
