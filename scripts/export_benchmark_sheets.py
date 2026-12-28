@@ -512,7 +512,7 @@ def export_workbook(run_root: Path, out_xlsx: Path) -> Path:
     ds_winner = winners.get("deepseek")
     ds_cost_1k = (ds_winner.get("cost_per_1k_reports_usd") or 0.0) if ds_winner else 0.0
     if ds_winner and ds_cost_1k > 0:
-        breakeven_k = round((540.00 / ds_cost_1k))
+        breakeven_k = round(540.00 / ds_cost_1k)
         a100_note = f"Full VRAM speed; breaks even vs {ds_winner['model']} only above ~{breakeven_k}k reports/month."
     else:
         a100_note = "Full VRAM speed for self-hosted/air-gapped deployments."
